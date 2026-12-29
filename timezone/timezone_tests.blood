@@ -1,0 +1,165 @@
+namespace deskmate.timezone
+
+priv const CLOCKS_PATH: str = "/data/timezones.json"
+priv const NEW_YORK_RULE: str = "EST5EDT,M3.2.0,M11.1.0"
+priv const NEW_YEAR_2026: i64 = 1767225600
+priv const SPRING_CHANGE_2026: i64 = 1772953200
+
+priv fn at_seconds(seconds: i64) -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1000000000 } }
+
+priv fn zone_block(offset_seconds: i64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("TZif2")
+    for _ in 0..15u64 { bytes.push_byte(0) }
+    for count in [0u32, 0u32, 0u32, 0u32, 1u32, 4u32] { bytes.push_u32_be(count) }
+    let encoded = if offset_seconds < 0 { offset_seconds + 4294967296 } else { offset_seconds }
+    bytes.push_u32_be(encoded.to_u32())
+    bytes.push_byte(0)
+    bytes.push_byte(0)
+    bytes.push_str("STD")
+    bytes.push_byte(0)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn install_zone(zone: str, offset_seconds: i64, rule: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(time.DEFAULT_ZONEINFO_DIR, zone)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let content = std.bytes.Bytes.new()
+    content.push_bytes(zone_block(offset_seconds))
+    content.push_bytes(zone_block(offset_seconds))
+    content.push_str("\n$rule\n")
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move content))?
+}
+
+pub fn install_zones() needs { std.sys.Fs } fails { std.sys.IoError } {
+    install_zone("Asia/Tokyo", 32400, "JST-9")?
+    install_zone("America/New_York", -18000, NEW_YORK_RULE)?
+    install_zone("America/Detroit", -18000, NEW_YORK_RULE)?
+    install_zone("America/Phoenix", -25200, "MST7")?
+    install_zone("Europe/Berlin", 3600, "CET-1CEST,M3.5.0,M10.5.0/3")?
+    install_zone("Europe/Busingen", 3600, "CET-1CEST,M3.5.0,M10.5.0/3")?
+    install_zone("Europe/London", 0, "GMT0BST,M3.5.0/1,M10.5.0")?
+    install_zone("UTC", 0, "UTC0")?
+    std.sys.write_text("/usr/share/zoneinfo/iso3166.tab", "# names\nDE\tGermany\nGB\tBritain (UK)\nJP\tJapan\nUS\tUnited States\n")?
+    std.sys.write_text("/usr/share/zoneinfo/zone.tab", "# zones\nDE\t+0\tEurope/Berlin\tmost\nDE\t+0\tEurope/Busingen\nGB\t+0\tEurope/London\nJP\t+0\tAsia/Tokyo\nUS\t+0\tAmerica/New_York\nUS\t+0\tAmerica/Detroit\nUS\t+0\tAmerica/Phoenix\n")?
+}
+
+test "places are found by country, code, city and zone name" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let now = at_seconds(NEW_YEAR_2026)
+        for query in ["Japan", "japan", "JP", "Tokyo", "asia/tokyo", "  Japan "] {
+            assert find_place(query, now)? == Place { zone: "Asia/Tokyo", name: "Japan" }
+        }
+        assert find_place("new york", now)? == Place { zone: "America/New_York", name: "New York" }
+        for query in ["UK", "Britain", "London"] { assert find_place(query, now)?.name == "Britain (UK)" }
+        assert find_place("utc", now)?.name == "UTC"
+    }
+}
+
+test "a country whose zones always agree counts as one" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        assert find_place("Germany", at_seconds(NEW_YEAR_2026))? == Place { zone: "Europe/Berlin", name: "Germany" }
+    }
+}
+
+test "a country with several times lists its cities" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        assert match (try find_place("United States", at_seconds(NEW_YEAR_2026))) {
+            .Err(error) => error == TimezoneError.AmbiguousPlace { country: "United States", choices: "New York, Detroit, Phoenix" },
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "unknown and blank places are reported" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let now = at_seconds(NEW_YEAR_2026)
+        assert match (try find_place("Atlantis", now)) { .Err(error) => error == TimezoneError.UnknownPlace { place: "Atlantis" }, .Ok(_) => false }
+        assert match (try find_place("../../etc/passwd", now)) { .Err(_) => true, .Ok(_) => false }
+        assert match (try find_place(" ", now)) { .Err(error) => error == TimezoneError.EmptyPlace, .Ok(_) => false }
+    }
+}
+
+test "the label and time follow a daylight saving change" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let place = Place { zone: "America/New_York", name: "New York" }
+        let before = read_clock(place, at_seconds(SPRING_CHANGE_2026 - 60))
+        assert before.label() == "New York (UTC-5)" && before.reading("2026-03-08") == "01:59"
+        let after = read_clock(place, at_seconds(SPRING_CHANGE_2026))
+        assert after.label() == "New York (UTC-4)" && after.reading("2026-03-08") == "03:00"
+        assert !before.is_daylight_saving && after.is_daylight_saving
+    }
+}
+
+test "a clock on another day names the weekday" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let clock = read_clock(Place { zone: "Asia/Tokyo", name: "Japan" }, at_seconds(NEW_YEAR_2026 - 3600))
+        assert clock.label() == "Japan (UTC+9)"
+        assert clock.reading("2025-12-31") == "Thu 08:00"
+        assert clock.reading("2026-01-01") == "08:00"
+    }
+}
+
+test "offsets show minutes only when needed" {
+    assert offset_label(0) == "UTC+0"
+    assert offset_label(20700) == "UTC+5:45"
+    assert offset_label(-12600) == "UTC-3:30"
+}
+
+test "clocks are added once and deleted by name, city or zone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        install_zones()?
+        for query in ["Japan", "Tokyo"] { let _ = change_places(CLOCKS_PATH, .Add { query: query.clone() })? }
+        assert load_places(CLOCKS_PATH)?.places.len() == 1
+        for query in ["japan", "tokyo", "Asia/Tokyo"] {
+            let _ = change_places(CLOCKS_PATH, .Add { query: "Japan" })?
+            assert change_places(CLOCKS_PATH, .Delete { query: query.clone() })?.name == "Japan"
+            assert load_places(CLOCKS_PATH)?.places.is_empty()
+        }
+        assert match (try change_places(CLOCKS_PATH, .Delete { query: "Japan" })) { .Err(error) => error == TimezoneError.NotConfigured { place: "Japan" }, .Ok(_) => false }
+    }
+}
+
+test "missing zone data is shown instead of a wrong time" {
+    provide { std.sys.MemFs } {
+        let clock = read_clock(Place { zone: "Asia/Tokyo", name: "Japan" }, at_seconds(0))
+        assert clock.label() == "Japan (no time zone data)" && clock.reading("1970-01-01") == "--:--"
+    }
+}
+
+test "a corrupt time zone file is reported and left untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        install_zones()?
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text(CLOCKS_PATH, "broken")?
+        assert match (try change_places(CLOCKS_PATH, .Add { query: "Japan" })) { .Err(_) => true, .Ok(_) => false }
+        assert std.sys.Fs.read_text(CLOCKS_PATH)? == "broken"
+    }
+}
+
+test "the commands print clocks as text and json" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        install_zones()?
+        assert run_command(CLOCKS_PATH, .Open) == 0
+        assert run_command(CLOCKS_PATH, .Add { place: ["Japan"], json: false }) == 0
+        assert run_command(CLOCKS_PATH, .Add { place: ["New", "York"], json: true }) == 0
+        assert run_command(CLOCKS_PATH, .List { json: false }) == 0
+        assert run_command(CLOCKS_PATH, .Delete { place: ["Japan"], json: false }) == 0
+        let expected = "No time zones added.\nJapan (UTC+9) 09:00\n{\"zone\":\"America/New_York\",\"name\":\"New York\",\"utc_offset\":\"UTC-5\",\"is_daylight_saving\":false,\"date\":\"1969-12-31\",\"time\":\"19:00\",\"weekday\":\"Wed\"}\nJapan (UTC+9) 09:00\nNew York (UTC-5) Wed 19:00\ndeleted Japan (UTC+9) 09:00\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == expected
+        assert run_command(CLOCKS_PATH, .Add { place: ["Atlantis"], json: false }) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no time zone found for Atlantis")
+    }
+}
+
+test "the command line parses into timezone actions" {
+    assert cli.parse<TimezoneAction>([])? == TimezoneAction.Open
+    assert cli.parse<TimezoneAction>(["add", "New", "York"])? == TimezoneAction.Add { place: ["New", "York"], json: false }
+    assert cli.parse<TimezoneAction>(["delete", "Japan", "--json"])? == TimezoneAction.Delete { place: ["Japan"], json: true }
+}

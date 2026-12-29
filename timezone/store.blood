@@ -1,0 +1,46 @@
+namespace deskmate.timezone
+
+priv const LOCK_TIMEOUT_SECONDS: i64 = 5
+
+pub enum PlaceChange {
+    Add { query: str },
+    Delete { query: str },
+}
+
+pub fn path_beside(todo_path: str) -> str {
+    std.path.join(std.path.parent(todo_path) ?? "/", "timezones.json")
+}
+
+pub fn load_places(path: str) -> PlaceList needs { std.sys.Fs } fails { TimezoneError } {
+    try {
+        if !std.sys.Fs.exists(path)? { return PlaceList.new() }
+        let list = std.json.decode<PlaceList>(std.sys.Fs.read_text(path)?)?
+        if list.version != FORMAT_VERSION {
+            fail TimezoneError.UnreadableData { path: path.clone(), reason: "unsupported format version ${list.version}" }
+        }
+        list
+    } catch {
+        std.sys.IoError { kind, .. } => fail TimezoneError.UnreadableData { path: path.clone(), reason: "$kind" },
+        std.Malformed { .. } => fail TimezoneError.UnreadableData { path: path.clone(), reason: "not valid UTF-8" },
+        std.json.Bad { .. } => fail TimezoneError.UnreadableData { path: path.clone(), reason: "not a valid time zone list" },
+        _ => ?,
+    }
+}
+
+pub fn change_places(path: str, change: PlaceChange) -> Place needs { std.sys.Fs, std.sys.Clock } fails { TimezoneError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(LOCK_TIMEOUT_SECONDS))?
+        defer std.sys.Fs.Lock.release(move lock)
+        let list = load_places(path)?
+        let place = match change {
+            .Add { query } => list.add(find_place(query, std.sys.Clock.wall())?),
+            .Delete { query } => list.delete(query.trim())?,
+        }
+        deskmate.storage.replace_text(path, std.json.encode_pretty(list))?
+        place
+    } catch {
+        std.sys.IoError { kind, .. } => fail TimezoneError.StorageFailed { path: path.clone(), reason: "$kind" },
+        _ => ?,
+    }
+}

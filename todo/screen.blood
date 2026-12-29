@@ -1,0 +1,792 @@
+namespace deskmate.todo
+
+priv const CHROME_ROWS: u64 = 4
+priv const MINIMUM_LIST_ROWS: u64 = 3
+priv const SIDE_PADDING: u64 = 2
+priv const NARROW_COLUMNS: u16 = 61
+priv const REFRESH_MILLISECONDS: u64 = 1000
+
+@derive(Copy)
+pub enum ScreenMessage { Refresh }
+
+@derive(Copy)
+pub enum ScreenMode {
+    Browsing,
+    Adding,
+    ChoosingCategory,
+    NamingCategory,
+    ChoosingSubcategory,
+    NamingSubcategory,
+    ConfirmingDelete { id: u64 },
+    SearchingPlaces,
+    ConfirmingClockDelete,
+}
+
+pub enum CategoryCursor {
+    Uncategorized,
+    Existing { id: str },
+    New,
+}
+
+pub enum ScreenRow {
+    Separator,
+    Heading { title: str },
+    Subheading { title: str },
+    Item { index: u64 },
+}
+
+pub struct ScreenState {
+    pub path: str
+    pub now: std.time.DateTime
+    pub day: std.time.Date
+    pub utc_offset_seconds: i64
+    pub list: TodoList
+    pub items: Vec<TodoItem>
+    pub rows: Vec<ScreenRow>
+    pub categories: Vec<Category>
+    pub category_cursor: CategoryCursor
+    pub chosen_category: CategoryChoice
+    pub was_category_named: bool
+    pub subcategory_cursor: CategoryCursor
+    pub selected_id: u64
+    pub selected_index: u64
+    pub first_visible: u64
+    pub mode: ScreenMode
+    pub input: tui.TextInputState
+    pub category_input: tui.TextInputState
+    pub subcategory_input: tui.TextInputState
+    pub clocks: Vec<deskmate.timezone.WorldClock>
+    pub focus: ScreenFocus
+    pub focused_index: u64
+    pub first_visible_clock: u64
+    pub place_input: tui.TextInputState
+    pub place_options: Vec<deskmate.timezone.PlaceOption>
+    pub place_matches: Vec<deskmate.timezone.PlaceOption>
+    pub place_cursor: u64
+    pub place_problem: str
+    pub load_problem: str
+    pub clock_problem: str
+    pub change_problem: str
+}
+
+pub fn ScreenState.new(path: str, now: std.time.DateTime) -> ScreenState {
+    ScreenState {
+        path: path.clone(),
+        now,
+        day: now.date,
+        utc_offset_seconds: 0,
+        list: TodoList.new(),
+        items: [],
+        rows: [],
+        categories: [],
+        category_cursor: .Uncategorized,
+        chosen_category: .Uncategorized,
+        was_category_named: false,
+        subcategory_cursor: .Uncategorized,
+        selected_id: 0,
+        selected_index: 0,
+        first_visible: 0,
+        mode: .Browsing,
+        input: tui.TextInputState.single_line(),
+        category_input: tui.TextInputState.single_line(),
+        subcategory_input: tui.TextInputState.single_line(),
+        clocks: [],
+        focus: .Items,
+        focused_index: 0,
+        first_visible_clock: 0,
+        place_input: tui.TextInputState.single_line(),
+        place_options: [],
+        place_matches: [],
+        place_cursor: 0,
+        place_problem: "",
+        load_problem: "",
+        clock_problem: "",
+        change_problem: "",
+    }
+}
+
+priv fn is_past(state: ScreenState) -> bool { state.day < state.now.date }
+
+priv fn index_of(items: Vec<TodoItem>, id: u64) -> Option<u64> {
+    for index in 0..items.len() {
+        if items[index].id == id { return .Some(index) }
+    }
+    .None
+}
+
+priv fn select_index(mut state: ScreenState, index: u64) {
+    if state.items.is_empty() {
+        state.selected_index = 0
+        state.selected_id = 0
+        return
+    }
+    state.selected_index = std.num.min(index, state.items.len() - 1)
+    state.selected_id = state.items[state.selected_index].id
+}
+
+priv fn arrange_items(mut state: ScreenState, items: Vec<TodoItem>) {
+    for item in items {
+        state.rows.push(.Item { index: state.items.len() })
+        state.items.push(item.clone())
+    }
+}
+
+priv fn arrange_groups(mut state: ScreenState, groups: Vec<ItemGroup>) {
+    state.items = []
+    state.rows = []
+    for group in groups {
+        if !state.rows.is_empty() { state.rows.push(.Separator) }
+        if group.title is .Some(title) { state.rows.push(.Heading { title: title.clone() }) }
+        arrange_items(mut state, group.items)
+        for subgroup in group.subgroups {
+            state.rows.push(.Subheading { title: subgroup.title.clone() })
+            arrange_items(mut state, subgroup.items)
+        }
+    }
+}
+
+priv fn refresh_clocks(mut state: ScreenState, instant: std.time.Timestamp) needs { std.sys.Fs } {
+    try {
+        state.clocks = deskmate.timezone.read_clocks(deskmate.timezone.path_beside(state.path), instant)?
+        state.clock_problem = ""
+        settle_focus(mut state)
+    } catch {
+        error => { state.clock_problem = error.message() }
+    }
+}
+
+pub fn ScreenState.refresh(mut state: ScreenState) needs { std.sys.Fs, std.sys.Clock } {
+    let instant = std.sys.Clock.wall()
+    refresh_clocks(mut state, instant)
+    try {
+        let was_today = state.day == state.now.date
+        state.now = local_at(instant)?
+        if was_today { state.day = state.now.date }
+        state.utc_offset_seconds = local_offset_at(instant)?
+        state.list = load_list(state.path)?
+        state.categories = state.list.categories.clone()
+        state.load_problem = ""
+    } catch {
+        error => { state.load_problem = error.message() }
+    }
+    let groups = state.list.groups_for(std.time.format_date(state.day), std.time.format_date(state.now.date))
+    arrange_groups(mut state, groups)
+    let index = index_of(state.items, state.selected_id) ?? state.selected_index
+    select_index(mut state, index)
+    if state.mode is .ConfirmingDelete(id) {
+        if index_of(state.items, id) is .None { state.mode = .Browsing }
+    }
+}
+
+priv fn confirm_editable(mut state: ScreenState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    state.refresh()
+    if is_past(state) { state.change_problem = TodoError.ReadOnlyDay.message() }
+    !is_past(state)
+}
+
+priv fn apply_change(mut state: ScreenState, change: TodoChange) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let is_choice_missing = false
+    try {
+        let changed = change_list(state.path, change)?
+        if change is .Add { .. } { state.selected_id = changed.item.id }
+    } catch {
+        error => {
+            state.change_problem = error.message()
+            is_choice_missing = error == TodoError.UnknownCategory || error == TodoError.UnknownSubcategory
+        }
+    }
+    state.refresh()
+    is_choice_missing
+}
+
+priv fn chosen_subcategories(state: ScreenState) -> Vec<Subcategory> {
+    if state.chosen_category is .Existing { id } {
+        for category in state.categories {
+            if category.id == id { return category.subcategories.clone() }
+        }
+    }
+    []
+}
+
+priv fn category_ids(state: ScreenState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for category in state.categories { ids.push(category.id.clone()) }
+    ids
+}
+
+priv fn subcategory_ids(state: ScreenState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for subcategory in chosen_subcategories(state) { ids.push(subcategory.id.clone()) }
+    ids
+}
+
+priv fn cursor_index(cursor: CategoryCursor, ids: Vec<str>) -> u64 {
+    match cursor {
+        .Uncategorized => 0,
+        .Existing { id } => {
+            for index in 0..ids.len() {
+                if ids[index] == id { return index + 1 }
+            }
+            0
+        }
+        .New => ids.len() + 1,
+    }
+}
+
+priv fn cursor_at(ids: Vec<str>, index: u64) -> CategoryCursor {
+    if index == 0 { return .Uncategorized }
+    if index > ids.len() { return .New }
+    .Existing { id: ids[index - 1].clone() }
+}
+
+priv fn reopen_category_step(mut state: ScreenState) {
+    state.category_cursor = .Uncategorized
+    if state.was_category_named {
+        state.mode = .NamingCategory
+    } else if state.categories.is_empty() {
+        start_naming(mut state)
+    } else {
+        state.mode = .ChoosingCategory
+    }
+}
+
+priv fn save_new_item(mut state: ScreenState, move category: CategoryChoice, move subcategory: SubcategoryChoice) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text = state.input.text()
+    state.mode = .Browsing
+    if !confirm_editable(mut state) { return }
+    let day = std.time.format_date(state.day)
+    if apply_change(mut state, .Add { text, category, subcategory, day: .Some(day) }) { reopen_category_step(mut state) }
+}
+
+priv fn save_in_chosen(mut state: ScreenState, move subcategory: SubcategoryChoice) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let category = state.chosen_category.clone()
+    save_new_item(mut state, category, subcategory)
+}
+
+priv fn start_naming_subcategory(mut state: ScreenState) {
+    state.subcategory_input.clear()
+    state.mode = .NamingSubcategory
+}
+
+priv fn start_subcategorizing(mut state: ScreenState, move category: CategoryChoice, was_named: bool) {
+    state.chosen_category = category
+    state.was_category_named = was_named
+    state.subcategory_cursor = .Uncategorized
+    if chosen_subcategories(state).is_empty() { start_naming_subcategory(mut state) } else { state.mode = .ChoosingSubcategory }
+}
+
+priv fn return_to_category(mut state: ScreenState) {
+    state.mode = if state.was_category_named { .NamingCategory } else { .ChoosingCategory }
+}
+
+priv fn start_naming(mut state: ScreenState) {
+    state.category_input.clear()
+    state.mode = .NamingCategory
+}
+
+priv fn start_categorizing(mut state: ScreenState) {
+    state.category_cursor = .Uncategorized
+    if state.categories.is_empty() { start_naming(mut state) } else { state.mode = .ChoosingCategory }
+}
+
+priv fn paste_into(mut input: tui.TextInputState, span: std.bytes.Span, received: [u8]) {
+    let pasted = std.text.from_utf8_slice(received[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? ""
+    let _ = input.paste(pasted)
+}
+
+priv fn handle_choosing(mut state: ScreenState, event: terminal.Event) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ids = category_ids(state)
+    let index = cursor_index(state.category_cursor, ids)
+    if is_key(event, terminal.KEY_DOWN) {
+        state.category_cursor = cursor_at(ids, index + 1)
+    } else if is_key(event, terminal.KEY_UP) {
+        state.category_cursor = cursor_at(ids, index.saturating_sub(1))
+    } else if is_key(event, terminal.KEY_ESCAPE) {
+        state.mode = .Adding
+    } else if is_key(event, terminal.KEY_ENTER) {
+        match cursor_at(ids, index) {
+            .Uncategorized => save_new_item(mut state, .Uncategorized, .Unspecified),
+            .Existing { id } => start_subcategorizing(mut state, .Existing { id: id.clone() }, false),
+            .New => start_naming(mut state),
+        }
+    }
+}
+
+priv fn handle_naming(mut state: ScreenState, event: terminal.Event, received: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match event {
+        .Key { code, mods, kind, .. } => match state.category_input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => {
+                let title = state.category_input.text()
+                if title.trim().is_empty() {
+                    if state.categories.is_empty() {
+                        save_new_item(mut state, .Uncategorized, .Unspecified)
+                    } else {
+                        state.mode = .ChoosingCategory
+                    }
+                } else if find_titled(state.categories, title) is .Some(category) {
+                    start_subcategorizing(mut state, .Existing { id: category.id.clone() }, true)
+                } else {
+                    start_subcategorizing(mut state, .Titled { title }, true)
+                }
+            }
+            .Cancel => { state.mode = if state.categories.is_empty() { .Adding } else { .ChoosingCategory } }
+            _ => {}
+        },
+        .Paste { span } => paste_into(mut state.category_input, span, received),
+        _ => {}
+    }
+}
+
+priv fn handle_choosing_subcategory(mut state: ScreenState, event: terminal.Event) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ids = subcategory_ids(state)
+    let index = cursor_index(state.subcategory_cursor, ids)
+    if is_key(event, terminal.KEY_DOWN) {
+        state.subcategory_cursor = cursor_at(ids, index + 1)
+    } else if is_key(event, terminal.KEY_UP) {
+        state.subcategory_cursor = cursor_at(ids, index.saturating_sub(1))
+    } else if is_key(event, terminal.KEY_ESCAPE) {
+        return_to_category(mut state)
+    } else if is_key(event, terminal.KEY_ENTER) {
+        match cursor_at(ids, index) {
+            .Uncategorized => save_in_chosen(mut state, .Unspecified),
+            .Existing { id } => save_in_chosen(mut state, .Existing { id: id.clone() }),
+            .New => start_naming_subcategory(mut state),
+        }
+    }
+}
+
+priv fn handle_naming_subcategory(mut state: ScreenState, event: terminal.Event, received: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let has_options = !chosen_subcategories(state).is_empty()
+    match event {
+        .Key { code, mods, kind, .. } => match state.subcategory_input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => {
+                let title = state.subcategory_input.text()
+                if title.trim().is_empty() && has_options {
+                    state.mode = .ChoosingSubcategory
+                } else {
+                    save_in_chosen(mut state, .Titled { title })
+                }
+            }
+            .Cancel => { if has_options { state.mode = .ChoosingSubcategory } else { return_to_category(mut state) } }
+            _ => {}
+        },
+        .Paste { span } => paste_into(mut state.subcategory_input, span, received),
+        _ => {}
+    }
+}
+
+priv fn handle_adding(mut state: ScreenState, event: terminal.Event, received: [u8]) {
+    match event {
+        .Key { code, mods, kind, .. } => match state.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => {
+                if state.input.text().trim().is_empty() {
+                    state.mode = .Browsing
+                } else {
+                    start_categorizing(mut state)
+                }
+            }
+            .Cancel => { state.mode = .Browsing }
+            _ => {}
+        },
+        .Paste { span } => paste_into(mut state.input, span, received),
+        _ => {}
+    }
+}
+
+priv fn is_key(event: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), event) }
+
+priv fn handle_confirming(mut state: ScreenState, event: terminal.Event, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if is_key(event, 'y') {
+        state.mode = .Browsing
+        if confirm_editable(mut state) { let _ = apply_change(mut state, .Remove { id }) }
+    } else if is_key(event, 'n') || is_key(event, terminal.KEY_ESCAPE) {
+        state.mode = .Browsing
+    }
+}
+
+priv fn show_previous_day(mut state: ScreenState) needs { std.sys.Fs, std.sys.Clock } {
+    let first_day = state.list.first_day(std.time.format_date(state.now.date))
+    if std.time.format_date(state.day) > first_day {
+        state.day = std.time.add_days_checked(state.day, -1) ?? state.day
+        state.refresh()
+    }
+}
+
+priv fn handle_browsing(mut state: ScreenState, event: terminal.Event) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if is_key(event, terminal.KEY_LEFT) {
+        show_previous_day(mut state)
+        return
+    }
+    if is_key(event, terminal.KEY_RIGHT) {
+        state.day = std.time.add_days_checked(state.day, 1) ?? state.day
+        state.refresh()
+        return
+    }
+    if !(state.focus is .Items) {
+        handle_browsing_clocks(mut state, event)
+        return
+    }
+    if is_key(event, terminal.KEY_UP) && (state.items.is_empty() || state.selected_index == 0) {
+        let last = state.clocks.len().saturating_sub(1)
+        focus_clock(mut state, last)
+        return
+    }
+    if is_key(event, 'a') && !is_past(state) {
+        state.input.clear()
+        state.mode = .Adding
+        return
+    }
+    if state.items.is_empty() { return }
+    let index = state.selected_index
+    if is_key(event, terminal.KEY_DOWN) {
+        select_index(mut state, index + 1)
+    } else if is_key(event, terminal.KEY_UP) {
+        select_index(mut state, index.saturating_sub(1))
+    } else if is_past(state) {
+        return
+    } else if is_key(event, ' ') || is_key(event, terminal.KEY_ENTER) {
+        let is_done = !state.items[index].is_done()
+        let id = state.selected_id
+        if confirm_editable(mut state) { let _ = apply_change(mut state, .SetDone { id, is_done }) }
+    } else if is_key(event, 'd') {
+        state.mode = .ConfirmingDelete(state.selected_id)
+    }
+}
+
+pub fn handle_event(mut state: ScreenState, event: terminal.Event, received: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) { return .Quit }
+    if event is .Key { kind, .. } {
+        if kind != terminal.KEY_RELEASE { state.change_problem = "" }
+    }
+    match state.mode {
+        .Adding => handle_adding(mut state, event, received),
+        .ChoosingCategory => handle_choosing(mut state, event),
+        .NamingCategory => handle_naming(mut state, event, received),
+        .ChoosingSubcategory => handle_choosing_subcategory(mut state, event),
+        .NamingSubcategory => handle_naming_subcategory(mut state, event, received),
+        .ConfirmingDelete(id) => handle_confirming(mut state, event, id),
+        .SearchingPlaces => handle_searching(mut state, event, received),
+        .ConfirmingClockDelete => handle_confirming_clock(mut state, event),
+        .Browsing => {
+            if is_key(event, 'q') { return .Quit }
+            handle_browsing(mut state, event)
+        }
+    }
+    .Redraw
+}
+
+priv fn day_number(date: std.time.Date) -> u64 { date.day.to_u64() }
+
+priv fn header_date(date: std.time.Date) -> str {
+    "${std.time.weekday_short(std.time.weekday(date))}, ${day_number(date)} ${std.time.month_short(date.month)}"
+}
+
+priv fn short_day(iso_date: str) -> str {
+    try {
+        let date = std.time.parse_date(iso_date)?
+        "${day_number(date)} ${std.time.month_short(date.month)}"
+    } catch {
+        std.Malformed { .. } => iso_date.clone(),
+    }
+}
+
+priv fn row_of_item(rows: Vec<ScreenRow>, item_index: u64) -> u64 {
+    for row in 0..rows.len() {
+        if rows[row] is .Item { index } {
+            if index == item_index { return row }
+        }
+    }
+    0
+}
+
+priv fn leading_row(rows: Vec<ScreenRow>, item_row: u64) -> u64 {
+    let start = item_row
+    while start > 0 && !(rows[start - 1] is .Item { .. }) { start -= 1 }
+    start
+}
+
+priv fn scroll_to_selection(mut state: ScreenState, capacity: u64) {
+    let selected_row = row_of_item(state.rows, state.selected_index)
+    let group_start = leading_row(state.rows, selected_row)
+    if group_start < state.first_visible { state.first_visible = group_start }
+    if selected_row >= state.first_visible + capacity {
+        state.first_visible = selected_row + 1 - capacity
+    }
+    let last_start = state.rows.len().saturating_sub(capacity)
+    state.first_visible = std.num.min(state.first_visible, last_start)
+}
+
+priv fn draw_item(item: TodoItem, is_selected: bool, day: str, today: str, mut view: tui.View<ScreenMessage>) {
+    let background = if is_selected { view.theme.selected } else { ui.tokens.PackedColor.default() }
+    let accent = view.theme.accent.foreground
+    let quiet = view.theme.quiet.foreground
+    let is_done = item.is_done()
+    let start = item.starts_on(today)
+    view.row(tui.Box { width: .Fill, background }) { mut view =>
+        view.text(if is_selected { "› " } else { "  " }, .{ foreground: accent })
+        view.text(if is_done { "☑ " } else { "☐ " }, .{ foreground: accent })
+        view.row(tui.Box { width: .Fill, clip: true }) { mut view =>
+            view.text_untrusted(item.text, .{ strike: is_done, dim: is_done })
+        }
+        if start != day {
+            view.text_untrusted("  since ${short_day(start)}", .{ foreground: quiet })
+        }
+    }
+}
+
+priv fn draw_heading(title: str, indent: str, mut view: tui.View<ScreenMessage>) {
+    view.row(tui.Box { width: .Fill, clip: true }) { mut view =>
+        view.text(indent)
+        view.text_untrusted(title, .{ bold: true })
+    }
+}
+
+priv fn empty_message(state: ScreenState) -> str {
+    if is_past(state) {
+        "Nothing on this day."
+    } else if state.day == state.now.date {
+        "Nothing to do yet. Press a to add an item."
+    } else {
+        "Nothing planned yet. Press a to add an item."
+    }
+}
+
+priv fn draw_list(state: ScreenState, capacity: u64, mut view: tui.View<ScreenMessage>) {
+    let quiet = view.theme.quiet.foreground
+    let day = std.time.format_date(state.day)
+    let today = std.time.format_date(state.now.date)
+    if state.items.is_empty() { view.text(empty_message(state), .{ foreground: quiet }) }
+    let end = std.num.min(state.first_visible + capacity, state.rows.len())
+    for row in state.first_visible..end {
+        match state.rows[row] {
+            .Separator => view.divider(),
+            .Heading { title } => draw_heading(title, "  ", mut view),
+            .Subheading { title } => draw_heading(title, "    ", mut view),
+            .Item { index } => draw_item(state.items[index], state.focus is .Items && index == state.selected_index, day, today, mut view),
+        }
+    }
+}
+
+priv fn draw_options(titles: Vec<str>, selected: u64, none_label: str, new_label: str, capacity: u64, mut view: tui.View<ScreenMessage>) {
+    let accent = view.theme.accent.foreground
+    let option_count = titles.len() + 2
+    let start = (selected + 1).saturating_sub(capacity)
+    for index in start..std.num.min(start + capacity, option_count) {
+        let is_selected = index == selected
+        let background = if is_selected { view.theme.selected } else { ui.tokens.PackedColor.default() }
+        view.row(tui.Box { width: .Fill, background, clip: true }) { mut view =>
+            view.text(if is_selected { "› " } else { "  " }, .{ foreground: accent })
+            if index == 0 {
+                view.text(none_label)
+            } else if index > titles.len() {
+                view.text(new_label)
+            } else {
+                view.text_untrusted(titles[index - 1])
+            }
+        }
+    }
+}
+
+priv fn draw_category_options(state: ScreenState, capacity: u64, mut view: tui.View<ScreenMessage>) {
+    let titles: Vec<str> = []
+    for category in state.categories { titles.push(category.title.clone()) }
+    let selected = cursor_index(state.category_cursor, category_ids(state))
+    draw_options(titles, selected, "No category", "+ New category", capacity, mut view)
+}
+
+priv fn draw_subcategory_options(state: ScreenState, capacity: u64, mut view: tui.View<ScreenMessage>) {
+    let titles: Vec<str> = []
+    for subcategory in chosen_subcategories(state) { titles.push(subcategory.title.clone()) }
+    let selected = cursor_index(state.subcategory_cursor, subcategory_ids(state))
+    draw_options(titles, selected, "No sub-category", "+ New sub-category", capacity, mut view)
+}
+
+priv fn draw_prompt(mut state: ScreenState, mut view: tui.View<ScreenMessage>) {
+    let danger = view.theme.danger.foreground
+    match state.mode {
+        .Adding => {
+            view.row(tui.Box { width: .Fill }) { mut view =>
+                view.text("New item: ")
+                tui.text_input_themed(mut view, "new-item", mut state.input, "What needs doing?")
+            }
+        }
+        .ChoosingCategory => {
+            view.row(tui.Box { width: .Fill, clip: true }) { mut view =>
+                view.text("Category for: ")
+                view.text_untrusted(state.input.text())
+            }
+        }
+        .NamingCategory => {
+            let label = if state.categories.is_empty() { "New category (optional): " } else { "New category: " }
+            view.row(tui.Box { width: .Fill }) { mut view =>
+                view.text(label)
+                tui.text_input_themed(mut view, "new-category", mut state.category_input, "Title")
+            }
+        }
+        .ChoosingSubcategory => {
+            view.row(tui.Box { width: .Fill, clip: true }) { mut view =>
+                view.text("Sub-category for: ")
+                view.text_untrusted(state.input.text())
+            }
+        }
+        .NamingSubcategory => {
+            let label = if chosen_subcategories(state).is_empty() { "Sub-category (optional): " } else { "New sub-category: " }
+            view.row(tui.Box { width: .Fill }) { mut view =>
+                view.text(label)
+                tui.text_input_themed(mut view, "new-subcategory", mut state.subcategory_input, "Title")
+            }
+        }
+        .ConfirmingDelete(_) => view.text("Delete this item?  y yes   n no", .{ foreground: danger }),
+        .SearchingPlaces => {
+            view.row(tui.Box { width: .Fill }) { mut view =>
+                view.text("Add time zone: ")
+                tui.text_input_themed(mut view, "new-time-zone", mut state.place_input, "City or country")
+            }
+        }
+        .ConfirmingClockDelete => {
+            let question = delete_question(state, view.cols)
+            view.text_untrusted(question, .{ foreground: danger })
+        }
+        .Browsing => {
+            let background_problem = if state.load_problem.is_empty() { state.clock_problem.clone() } else { state.load_problem.clone() }
+            let problem = if state.change_problem.is_empty() { background_problem } else { state.change_problem.clone() }
+            view.text_untrusted(problem, .{ foreground: danger, width: .Fill })
+        }
+    }
+}
+
+priv fn hints(state: ScreenState, columns: u16) -> str {
+    match state.mode {
+        .Adding => "enter next   esc cancel",
+        .ChoosingCategory => "↑↓ choose   enter select   esc back",
+        .NamingCategory => "enter next   esc back",
+        .ChoosingSubcategory => "↑↓ choose   enter select   esc back",
+        .NamingSubcategory => "enter save   esc back",
+        .ConfirmingDelete(_) => "",
+        .SearchingPlaces => "↑↓ choose   enter add   esc cancel",
+        .ConfirmingClockDelete => "",
+        .Browsing => if !(state.focus is .Items) {
+            clock_hints(focused_clock(state).is_some(), columns)
+        } else if is_past(state) {
+            "←→ day   ↑↓ move   q quit"
+        } else if columns < NARROW_COLUMNS {
+            "←→↑↓  space  a add  d delete  q quit"
+        } else {
+            "←→ day   ↑↓ move   space toggle   a add   d delete   q quit"
+        },
+    }
+}
+
+priv fn draw_clock(clock: deskmate.timezone.WorldClock, today: str, is_selected: bool, mut view: tui.View<ScreenMessage>) {
+    let quiet = view.theme.quiet.foreground
+    let accent = view.theme.accent.foreground
+    let background = if is_selected { view.theme.selected } else { ui.tokens.PackedColor.default() }
+    view.row(tui.Box { width: .Fill, background }) { mut view =>
+        view.row(tui.Box { width: .Fill, clip: true }) { mut view =>
+            view.spacer(.Fill, .Fixed(1))
+            view.text(if is_selected { "› " } else { "" }, .{ foreground: accent })
+            view.text_untrusted(clock.label(), .{ foreground: quiet })
+        }
+        view.text("  ${clock.reading(today)}")
+    }
+}
+
+priv fn day_title(state: ScreenState) -> str {
+    if state.day.year == state.now.date.year { header_date(state.day) } else { "${header_date(state.day)} ${state.day.year}" }
+}
+
+priv fn day_label(state: ScreenState) -> str {
+    if is_past(state) { "  Read-only" } else if state.day == state.now.date { "  Today" } else { "" }
+}
+
+priv fn local_label(offset_seconds: i64, room: u64) -> str {
+    let offset = deskmate.timezone.offset_label(offset_seconds)
+    let full = "Local ($offset)"
+    if full.len() < room { full } else if offset.len() < room { offset } else { "" }
+}
+
+priv fn draw_local_time(state: ScreenState, mut view: tui.View<ScreenMessage>) {
+    let title = day_title(state)
+    let marker = day_label(state)
+    let time = "  ${std.time.format_civil(state.now, "%H:%M")}"
+    let is_selected = state.focus is .Local
+    let pointer = if is_selected { "› " } else { "" }
+    let pointer_columns: u64 = if is_selected { 2 } else { 0 }
+    let background = if is_selected { view.theme.selected } else { ui.tokens.PackedColor.default() }
+    let accent = view.theme.accent.foreground
+    let room = view.cols.to_u64().saturating_sub(SIDE_PADDING + pointer_columns + title.len() + marker.len() + time.len())
+    let label = local_label(state.utc_offset_seconds, room)
+    let quiet = view.theme.quiet.foreground
+    let marker_color = if is_past(state) { quiet } else { view.theme.accent.foreground }
+    view.row(tui.Box { width: .Fill }) { mut view =>
+        view.text(title, .{ bold: true })
+        view.text(marker, .{ bold: !is_past(state), foreground: marker_color })
+        view.spacer(.Fill, .Fixed(1))
+        view.row(tui.Box { background }) { mut view =>
+            view.text(pointer, .{ foreground: accent })
+            view.text(label, .{ foreground: quiet })
+            view.text(time, .{ bold: true })
+        }
+    }
+}
+
+pub fn draw_screen(mut state: ScreenState, mut view: tui.View<ScreenMessage>) {
+    let available = view.rows.to_u64().saturating_sub(CHROME_ROWS)
+    let clock_count = visible_clock_count(state, available)
+    let capacity = std.num.max(available.saturating_sub(clock_count), 1)
+    scroll_clocks(mut state, clock_count)
+    scroll_to_selection(mut state, capacity)
+    let today = std.time.format_date(state.now.date)
+    let quiet = view.theme.quiet.foreground
+    let columns = view.cols
+    view.col(tui.Box { width: .Fill, height: .Fill, padding: .xy(1, 0) }) { mut view =>
+        draw_local_time(state, mut view)
+        let highlighted = focused_clock(state)
+        for index in state.first_visible_clock..state.first_visible_clock + clock_count {
+            let is_selected = if highlighted is .Some(chosen) { chosen == index } else { false }
+            draw_clock(state.clocks[index], today, is_selected, mut view)
+        }
+        view.divider()
+        view.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut view =>
+            if state.mode is .ChoosingCategory {
+                draw_category_options(state, capacity, mut view)
+            } else if state.mode is .SearchingPlaces {
+                draw_places(state, capacity, mut view)
+            } else if state.mode is .ChoosingSubcategory {
+                draw_subcategory_options(state, capacity, mut view)
+            } else {
+                draw_list(state, capacity, mut view)
+            }
+        }
+        draw_prompt(mut state, mut view)
+        if state.mode is .Browsing || state.change_problem.is_empty() {
+            view.text(hints(state, columns), .{ foreground: quiet })
+        } else {
+            view.text_untrusted(state.change_problem, .{ foreground: view.theme.danger.foreground, width: .Fill })
+        }
+    }
+}
+
+pub fn run_screen(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { TodoError } {
+    let config = tui.RunConfig { title: "deskmate", tick_ms: REFRESH_MILLISECONDS, mouse: false }
+    let runtime = tui.Runtime.new<ScreenMessage>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let state = ScreenState.new(path, local_now()?)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<ScreenMessage>(1)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(
+        mut runtime,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut state, mut view =>
+            state.refresh()
+            draw_screen(mut state, mut view)
+        },
+        { _, move _message => tui.Action.Redraw },
+        { mut state, event, received => handle_event(mut state, event, received) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

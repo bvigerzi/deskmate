@@ -1,0 +1,141 @@
+namespace deskmate.todo
+
+@derive(Eq, Show)
+priv struct CommandResult { status: u8, output: str, error_output: str }
+
+priv fn run_captured(action: TodoAction) -> CommandResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let status = run_text_action(action)
+    CommandResult {
+        status,
+        output: std.sys.Stdio.Capture.stdout_text()?,
+        error_output: std.sys.Stdio.Capture.stderr_text()?,
+    }
+}
+
+test "the text commands add, complete, view and remove items" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        assert run_captured(.View { json: false })?.output == "1970-01-01 Thursday\nNo items for today.\n"
+        assert run_captured(.Add { text: ["Write", "report"], category: .None, subcategory: .None, json: false })?.output == "1 [ ] Write report\n"
+        assert run_captured(.Add { text: ["Book travel"], category: .None, subcategory: .None, json: false })?.output == "2 [ ] Book travel\n"
+        assert run_captured(.Done { id: 1, json: false })?.output == "1 [x] Write report\n"
+        assert run_captured(.View { json: false })?.output == "1970-01-01 Thursday\n1 [x] Write report\n2 [ ] Book travel\n"
+        assert run_captured(.Undone { id: 1, json: false })?.output == "1 [ ] Write report\n"
+        assert run_captured(.Remove { id: 1, json: false })?.output == "removed 1 [ ] Write report\n"
+        assert run_captured(.Open)?.output == "1970-01-01 Thursday\n2 [ ] Book travel\n"
+    }
+}
+
+test "the view shows carried over items with their first day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let _ = run_captured(.Add { text: ["Book travel"], category: .None, subcategory: .None, json: false })?
+        let _ = run_captured(.Add { text: ["Finished"], category: .None, subcategory: .None, json: false })?
+        let _ = run_captured(.Done { id: 2, json: false })?
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        assert run_captured(.View { json: false })?.output == "1970-01-02 Friday\n1 [ ] Book travel (since 1970-01-01)\n"
+    }
+}
+
+test "json output carries the same data" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let added = run_captured(.Add { text: ["Say \"hi\""], category: .None, subcategory: .None, json: true })?
+        assert added.output == "{\"id\":1,\"text\":\"Say \\\"hi\\\"\",\"done\":false,\"created_on\":\"1970-01-01\",\"completed_on\":null,\"planned_for\":null,\"category\":null,\"subcategory\":null}\n"
+        let viewed = run_captured(.View { json: true })?
+        assert viewed.output == "{\"date\":\"1970-01-01\",\"weekday\":\"Thursday\",\"items\":[{\"id\":1,\"text\":\"Say \\\"hi\\\"\",\"done\":false,\"created_on\":\"1970-01-01\",\"completed_on\":null,\"planned_for\":null,\"category\":null,\"subcategory\":null}]}\n"
+    }
+}
+
+test "failures use stderr and a non-zero status" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let unknown = run_captured(.Done { id: 7, json: true })?
+        assert unknown.status == 1 && unknown.output == ""
+        assert unknown.error_output.contains("no item with id 7")
+        let blank = run_captured(.Add { text: [" "], category: .None, subcategory: .None, json: false })?
+        assert blank.status == 1 && blank.error_output.contains("cannot be empty")
+        let missing = run_captured(.Add { text: [], category: .None, subcategory: .None, json: false })?
+        assert missing.status == 1 && missing.error_output.contains("cannot be empty")
+    }
+}
+
+test "the command line parses into todo actions" {
+    assert cli.parse<TodoAction>([])? == TodoAction.Open
+    assert cli.parse<TodoAction>(["add", "Book", "travel", "--json"])? == TodoAction.Add { text: ["Book", "travel"], category: .None, subcategory: .None, json: true }
+    assert cli.parse<TodoAction>(["done", "3"])? == TodoAction.Done { id: 3, json: false }
+    assert match (try cli.parse<TodoAction>(["done", "three"])) { .Err(usage) => usage.code != 0, .Ok(_) => false }
+}
+
+test "the view groups items under category titles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        assert run_captured(.Add { text: ["Report"], category: .Some("Work"), subcategory: .None, json: false })?.output == "1 [ ] Report (category Work)\n"
+        let _ = run_captured(.Add { text: ["Milk"], category: .None, subcategory: .None, json: false })?
+        let _ = run_captured(.Add { text: ["Plumber"], category: .Some("Home"), subcategory: .None, json: false })?
+        let _ = run_captured(.Add { text: ["Invoice"], category: .Some("work"), subcategory: .None, json: false })?
+        assert run_captured(.View { json: false })?.output == "1970-01-01 Thursday\n2 [ ] Milk\n---\nWork\n1 [ ] Report\n4 [ ] Invoice\n---\nHome\n3 [ ] Plumber\n"
+    }
+}
+
+test "json items carry the category id and title" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let added = run_captured(.Add { text: ["Report"], category: .Some("Work"), subcategory: .None, json: true })?.output
+        let id = load_list(data_path()?)?.categories[0].id.clone()
+        let expected = "\"category\":{\"id\":\"$id\",\"title\":\"Work\"},\"subcategory\":null}"
+        assert added.contains(expected)
+        assert run_captured(.View { json: true })?.output.contains(expected)
+    }
+}
+
+test "the category option parses" {
+    assert cli.parse<TodoAction>(["add", "Report", "--category", "Work"])? == TodoAction.Add { text: ["Report"], category: .Some("Work"), subcategory: .None, json: false }
+}
+
+test "the view shows sub-categories under their category" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let added = run_captured(.Add { text: ["Footer"], category: .Some("Work"), subcategory: .Some("Website"), json: false })?
+        assert added.output == "1 [ ] Footer (category Work, sub-category Website)\n"
+        let _ = run_captured(.Add { text: ["Report"], category: .Some("Work"), subcategory: .None, json: false })?
+        let _ = run_captured(.Add { text: ["Paint"], category: .Some("Home"), subcategory: .None, json: false })?
+        assert run_captured(.View { json: false })?.output == "1970-01-01 Thursday\nWork\n2 [ ] Report\n  Website\n1 [ ] Footer\n---\nHome\n3 [ ] Paint\n"
+    }
+}
+
+test "json items carry the sub-category id and title" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let added = run_captured(.Add { text: ["Footer"], category: .Some("Work"), subcategory: .Some("Website"), json: true })?.output
+        let category = load_list(data_path()?)?.categories[0].clone()
+        let expected = "\"category\":{\"id\":\"${category.id}\",\"title\":\"Work\"},\"subcategory\":{\"id\":\"${category.subcategories[0].id}\",\"title\":\"Website\"}}"
+        assert added.contains(expected)
+        assert run_captured(.View { json: true })?.output.contains(expected)
+    }
+}
+
+test "a sub-category without a category is an error and saves nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        let missing = run_captured(.Add { text: ["Footer"], category: .None, subcategory: .Some("Website"), json: false })?
+        assert missing.status == 1 && missing.output == "" && missing.error_output.contains("a sub-category needs a category")
+        let blank = run_captured(.Add { text: ["Footer"], category: .Some(" "), subcategory: .Some("Website"), json: false })?
+        assert blank.status == 1 && blank.error_output.contains("a sub-category needs a category")
+        assert load_list(data_path()?)?.items.is_empty()
+        assert run_captured(.Add { text: ["Footer"], category: .None, subcategory: .Some(" "), json: false })?.status == 0
+    }
+}
+
+test "the sub-category option parses" {
+    assert cli.parse<TodoAction>(["add", "Footer", "--category", "Work", "--subcategory", "Website"])? == TodoAction.Add { text: ["Footer"], category: .Some("Work"), subcategory: .Some("Website"), json: false }
+}
+
+test "a planned item says when it is planned for" {
+    let item = TodoItem { id: 4, text: "Call bank", created_on: "2026-12-28", completed_on: .None, planned_for: .Some("2026-12-30"), category_id: .None, subcategory_id: .None }
+    assert item_text(item, "2026-12-28") == "4 [ ] Call bank (planned for 2026-12-30)"
+    assert item_text(item, "2026-12-30") == "4 [ ] Call bank"
+    assert item_text(item, "2026-12-31") == "4 [ ] Call bank (since 2026-12-30)"
+}

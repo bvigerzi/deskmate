@@ -1,0 +1,261 @@
+namespace deskmate.todo
+
+priv const PLACES_PATH: str = "/data/timezones.json"
+
+priv fn add_clock(query: str) needs { std.sys.Fs, std.sys.Clock } fails { deskmate.timezone.TimezoneError } {
+    let _ = deskmate.timezone.change_places(PLACES_PATH, .Add { query: query.clone() })?
+}
+
+priv fn delete_clock(query: str) needs { std.sys.Fs, std.sys.Clock } fails { deskmate.timezone.TimezoneError } {
+    let _ = deskmate.timezone.change_places(PLACES_PATH, .Delete { query: query.clone() })?
+}
+
+priv fn screen_with_clocks(texts: Vec<str>, places: Vec<str>) -> ScreenState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TodoError, deskmate.timezone.TimezoneError, std.sys.IoError } {
+    deskmate.timezone.install_zones()?
+    for place in places { add_clock(place)? }
+    screen_with(texts)?
+}
+
+priv fn saved_clocks() -> str needs { std.sys.Fs } fails { deskmate.timezone.TimezoneError } {
+    let names: Vec<str> = []
+    for place in deskmate.timezone.load_places(PLACES_PATH)?.places { names.push(place.name.clone()) }
+    std.text.join(names, ", ")
+}
+
+priv fn press_times(mut state: ScreenState, code: u32, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for _ in 0..count { let _ = press(mut state, code) }
+}
+
+test "up from the first item moves through the time zones to local and down returns" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One", "Two"], ["Japan", "New York"])?
+        let start = rendered(mut state, 60, 14)
+        assert start.contains("› ☐ One") && !start.contains("› Japan")
+        let _ = press(mut state, terminal.KEY_UP)
+        let on_last = rendered(mut state, 60, 14)
+        assert on_last.contains("› New York (UTC-5)") && !on_last.contains("› ☐")
+        let _ = press(mut state, terminal.KEY_UP)
+        assert rendered(mut state, 60, 14).contains("› Japan (UTC+9)")
+        press_times(mut state, terminal.KEY_UP, 3)
+        let on_local = rendered(mut state, 60, 14)
+        assert on_local.contains("› Local (UTC+0)") && !on_local.contains("› Japan")
+        press_times(mut state, terminal.KEY_DOWN, 2)
+        assert rendered(mut state, 60, 14).contains("› New York")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert rendered(mut state, 60, 14).contains("› ☐ One")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.selected_id == 2
+    }
+}
+
+test "an empty list leads to local and keeps its own add key" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks([], [])?
+        let _ = press(mut state, 'a')
+        assert state.mode is .Adding
+        press_times(mut state, terminal.KEY_ESCAPE, 1)
+        let _ = press(mut state, terminal.KEY_UP)
+        assert rendered(mut state, 60, 14).contains("› Local")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.focus is .Items
+    }
+}
+
+test "typing narrows the places and enter adds the chosen one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One"], [])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        let everything = rendered(mut state, 60, 16)
+        assert everything.contains("Add time zone: ") && everything.contains("› Berlin, Germany") && everything.contains("Tokyo, Japan")
+        assert !everything.contains("One")
+        type_text(mut state, "unit")
+        let narrowed = rendered(mut state, 60, 16)
+        assert narrowed.contains("› Detroit, United States") && narrowed.contains("UTC-7") && !narrowed.contains("Tokyo")
+        press_times(mut state, terminal.KEY_DOWN, 9)
+        assert rendered(mut state, 60, 16).contains("› Phoenix")
+        let _ = press(mut state, terminal.KEY_UP)
+        assert rendered(mut state, 60, 16).contains("› New York, United States")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert saved_clocks()? == "New York"
+        assert state.mode is .Browsing
+        assert rendered(mut state, 60, 16).contains("› New York (UTC-5)")
+    }
+}
+
+test "typing returns to the first match and keeps q and d as text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks([], [])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        press_times(mut state, terminal.KEY_DOWN, 3)
+        type_text(mut state, "d")
+        assert state.place_cursor == 0
+        assert rendered(mut state, 60, 16).contains("› Detroit")
+        type_text(mut state, "q")
+        assert rendered(mut state, 60, 16).contains("No match. Try a country or a larger city nearby.")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .SearchingPlaces && saved_clocks()? == ""
+        let _ = press(mut state, terminal.KEY_ESCAPE)
+        assert state.mode is .Browsing && saved_clocks()? == ""
+    }
+}
+
+test "pasted text narrows the places" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks([], [])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        let _ = handle_event(mut state, .Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"japan")
+        assert rendered(mut state, 60, 16).contains("› Tokyo, Japan")
+    }
+}
+
+test "a place already shown is marked and enter highlights it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks([], ["Japan", "New York"])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        type_text(mut state, "tokyo")
+        assert rendered(mut state, 60, 16).contains("added  UTC+9")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert saved_clocks()? == "Japan, New York"
+        assert rendered(mut state, 60, 16).contains("› Japan")
+    }
+}
+
+test "missing system time zone files are reported in the search" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        assert rendered(mut state, 100, 16).contains("cannot read the system time zone data")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .SearchingPlaces
+    }
+}
+
+test "an unreadable time zone file is reported when adding and left untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One"], ["Japan"])?
+        std.sys.write_text(PLACES_PATH, "broken")?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        type_text(mut state, "berlin")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert rendered(mut state, 100, 16).contains("cannot read /data/timezones.json")
+        assert std.sys.Fs.read_text(PLACES_PATH)? == "broken"
+    }
+}
+
+test "deleting a time zone needs confirmation and moves to its neighbour" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One"], ["Japan", "New York"])?
+        press_times(mut state, terminal.KEY_UP, 2)
+        let _ = press(mut state, 'd')
+        assert rendered(mut state, 60, 14).contains("Delete Japan?  y yes   n no")
+        let _ = press(mut state, 'n')
+        assert saved_clocks()? == "Japan, New York"
+        let _ = press(mut state, 'd')
+        let _ = press(mut state, 'y')
+        assert saved_clocks()? == "New York"
+        assert rendered(mut state, 60, 14).contains("› New York")
+        let _ = press(mut state, 'd')
+        let _ = press(mut state, 'y')
+        assert saved_clocks()? == "" && rendered(mut state, 60, 14).contains("› Local")
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+    }
+}
+
+test "local cannot be deleted and its delete hint is hidden" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One"], ["Japan"])?
+        press_times(mut state, terminal.KEY_UP, 2)
+        let _ = press(mut state, 'd')
+        let _ = press(mut state, 'y')
+        assert state.mode is .Browsing && saved_clocks()? == "Japan"
+        for columns in [40u16, 120u16] {
+            let screen = rendered(mut state, columns, 14)
+            assert screen.contains("a add") && screen.contains("q quit") && !screen.contains("delete")
+        }
+    }
+}
+
+test "a time zone deleted elsewhere during the confirmation deletes nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One"], ["Japan", "New York"])?
+        press_times(mut state, terminal.KEY_UP, 2)
+        let _ = press(mut state, 'd')
+        delete_clock("Japan")?
+        state.refresh()
+        assert state.mode is .Browsing
+        let _ = press(mut state, 'y')
+        assert saved_clocks()? == "New York"
+        let _ = press(mut state, 'd')
+        delete_clock("New York")?
+        add_clock("Japan")?
+        let _ = press(mut state, 'y')
+        assert saved_clocks()? == "Japan"
+    }
+}
+
+test "item keys do nothing on a time zone and the day still changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One"], ["Japan"])?
+        pass_days(mut state, 1)
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, ' ')
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert !load_list(SCREEN_PATH)?.items[0].is_done()
+        let _ = press(mut state, terminal.KEY_LEFT)
+        let past = rendered(mut state, 60, 14)
+        assert past.contains("Read-only") && past.contains("› Japan") && past.contains("delete")
+        let _ = press(mut state, 'd')
+        let _ = press(mut state, 'y')
+        assert saved_clocks()? == ""
+        let _ = press(mut state, 'a')
+        type_text(mut state, "japan")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert saved_clocks()? == "Japan"
+    }
+}
+
+test "time zones scroll to the highlighted one even in a short window" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks(["One", "Two", "Three"], ["Japan", "New York", "Germany"])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let scrolled = rendered(mut state, 60, 9)
+        assert scrolled.contains("› Germany") && scrolled.contains("New York") && !scrolled.contains("Japan")
+        assert scrolled.contains("Three")
+        assert rendered(mut state, 60, 7).contains("› Germany")
+        press_times(mut state, terminal.KEY_UP, 2)
+        let first = rendered(mut state, 60, 9)
+        assert first.contains("› Japan") && !first.contains("Germany")
+    }
+}
+
+test "time zone hints and the delete question fit in 40 columns" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks([], ["Japan"])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let narrow = rendered(mut state, 40, 14)
+        assert narrow.contains("add") && narrow.contains("delete") && narrow.contains("q quit")
+        for columns in 60u16..70u16 { assert rendered(mut state, columns, 14).contains("q quit") }
+        state.clocks = [world_clock("St Vincent & the Grenadines", "UTC-4", "09:00")]
+        state.focus = .Clock { zone: "St Vincent & the Grenadines" }
+        state.mode = .ConfirmingClockDelete
+        assert rendered(mut state, 40, 14).contains("y yes   n no")
+    }
+}
+
+test "a place whose country is already shown is marked as added" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with_clocks([], ["Germany"])?
+        press_times(mut state, terminal.KEY_UP, 1)
+        let _ = press(mut state, 'a')
+        type_text(mut state, "busingen")
+        assert rendered(mut state, 60, 16).contains("added  UTC+1")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert saved_clocks()? == "Germany" && rendered(mut state, 60, 16).contains("› Germany")
+    }
+}

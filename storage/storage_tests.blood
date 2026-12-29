@@ -1,0 +1,29 @@
+namespace deskmate.storage
+
+priv const PRIVATE_MODE: u32 = 384
+
+priv fn permissions(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.stat(path)?.mode & PERMISSION_BITS).to_u32()
+}
+
+test "replacing a private file keeps it private" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("deskmate-storage")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = std.path.join(folder.path(), "todo.json")
+        let private_file = std.sys.AtomicFile.create(path, PRIVATE_MODE)?
+        std.sys.AtomicFile.commit(move private_file)?
+        assert permissions(path)? == PRIVATE_MODE
+        replace_text(path, "saved")?
+        assert std.sys.Fs.read_text(path)? == "saved"
+        assert permissions(path)? == PRIVATE_MODE
+    }
+}
+
+test "a missing file is created" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        replace_text("/data/todo.json", "saved")?
+        assert std.sys.Fs.read_text("/data/todo.json")? == "saved"
+    }
+}

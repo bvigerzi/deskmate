@@ -1,0 +1,21 @@
+namespace deskmate.storage
+
+priv const NEW_FILE_MODE: u32 = 420
+priv const PERMISSION_BITS: u16 = 511
+
+priv fn mode_for(target: str, is_existing: bool) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_existing { return NEW_FILE_MODE }
+    let permissions = (std.sys.Fs.stat(target)?.mode & PERMISSION_BITS).to_u32()
+    if permissions == 0 { NEW_FILE_MODE } else { permissions }
+}
+
+pub fn replace_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_existing = std.sys.Fs.exists(path)?
+    let target = if is_existing { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let staged = std.sys.AtomicFile.create(target, mode_for(target, is_existing)?)?
+    if (try staged.write_all(text)) is .Err(error) {
+        std.sys.AtomicFile.abort(move staged)
+        fail error
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}

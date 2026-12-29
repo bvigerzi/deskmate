@@ -1,0 +1,295 @@
+namespace deskmate.todo
+
+pub const FORMAT_VERSION: u64 = 1
+
+@derive(Eq, Show)
+pub enum TodoError {
+    EmptyText,
+    UnknownItem { id: u64 },
+    UnknownCategory,
+    UnknownSubcategory,
+    SubcategoryWithoutCategory,
+    IdentifierFailed,
+    UnknownHome,
+    UnreadableData { path: str, reason: str },
+    StorageFailed { path: str, reason: str },
+    ClockFailed,
+    ReadOnlyDay,
+}
+
+pub fn TodoError.message(error: TodoError) -> str {
+    match error {
+        .EmptyText => "item text cannot be empty",
+        .UnknownItem { id } => "no item with id $id",
+        .UnknownCategory => "that category no longer exists",
+        .UnknownSubcategory => "that sub-category no longer exists",
+        .SubcategoryWithoutCategory => "a sub-category needs a category",
+        .IdentifierFailed => "cannot create a category identifier",
+        .UnknownHome => "set HOME or an absolute XDG_DATA_HOME so the data file can be found",
+        .UnreadableData { path, reason } => "cannot read $path: $reason (the file was left unchanged)",
+        .StorageFailed { path, reason } => "cannot access $path: $reason",
+        .ClockFailed => "cannot read the local time",
+        .ReadOnlyDay => "past days are read-only",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Subcategory {
+    pub id: str
+    pub title: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Category {
+    pub id: str
+    pub title: str
+    pub subcategories: Vec<Subcategory> = []
+}
+
+pub enum CategoryChoice {
+    Uncategorized,
+    Existing { id: str },
+    Titled { title: str },
+}
+
+pub enum SubcategoryChoice {
+    Unspecified,
+    Existing { id: str },
+    Titled { title: str },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TodoItem {
+    pub id: u64
+    pub text: str
+    pub created_on: str
+    pub completed_on: Option<str>
+    pub planned_for: Option<str>
+    pub category_id: Option<str>
+    pub subcategory_id: Option<str>
+}
+
+pub fn TodoItem.is_done(item: TodoItem) -> bool { item.completed_on.is_some() }
+
+priv fn earlier_day(first: str, second: str) -> str { if first < second { first.clone() } else { second.clone() } }
+
+pub fn TodoItem.finished_on(item: TodoItem, today: str) -> Option<str> {
+    if item.completed_on is .Some(day) { .Some(earlier_day(day, today)) } else { .None }
+}
+
+pub fn TodoItem.starts_on(item: TodoItem, today: str) -> str {
+    let intended = if item.planned_for is .Some(day) { day.clone() } else { earlier_day(item.created_on, today) }
+    earlier_day(intended, item.finished_on(today) ?? intended)
+}
+
+@derive(std.Json)
+pub struct TodoList {
+    pub version: u64
+    pub next_id: u64
+    pub categories: Vec<Category> = []
+    pub items: Vec<TodoItem>
+}
+
+pub struct ItemSubgroup {
+    pub title: str
+    pub items: Vec<TodoItem>
+}
+
+pub struct ItemGroup {
+    pub title: Option<str>
+    pub items: Vec<TodoItem>
+    pub subgroups: Vec<ItemSubgroup>
+}
+
+pub fn TodoList.new() -> TodoList {
+    TodoList { version: FORMAT_VERSION, next_id: 1, categories: [], items: [] }
+}
+
+priv fn sanitize(raw_text: str) -> str {
+    let sanitized = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut sanitized, raw_text, false)
+    (sanitized.to_str() ?? "").trim()
+}
+
+priv fn clean_text(raw_text: str) -> str fails { TodoError } {
+    let text = sanitize(raw_text)
+    if text.is_empty() { fail .EmptyText }
+    text
+}
+
+priv fn position_of(list: TodoList, id: u64) -> u64 fails { TodoError } {
+    for index in 0..list.items.len() {
+        if list.items[index].id == id { return index }
+    }
+    fail .UnknownItem { id }
+}
+
+pub fn TodoList.find_category(list: TodoList, id: str) -> Option<Category> {
+    for category in list.categories {
+        if category.id == id { return .Some(category.clone()) }
+    }
+    .None
+}
+
+pub fn TodoList.category_of(list: TodoList, item: TodoItem) -> Option<Category> {
+    if item.category_id is .Some(id) { list.find_category(id) } else { .None }
+}
+
+pub fn TodoList.subcategory_of(list: TodoList, item: TodoItem) -> Option<Subcategory> {
+    if list.category_of(item) is .Some(category) {
+        for subcategory in category.subcategories {
+            if subcategory.id == (item.subcategory_id ?? "") { return .Some(subcategory.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn find_titled(categories: Vec<Category>, title: str) -> Option<Category> {
+    let clean_title = sanitize(title)
+    for category in categories {
+        if std.text.eq_fold(category.title, clean_title) { return .Some(category.clone()) }
+    }
+    .None
+}
+
+priv fn new_identifier() -> str needs { std.sys.Random } fails { TodoError } {
+    let identifier = std.Uuid.v4() catch { _ => fail TodoError.IdentifierFailed }
+    identifier.text()
+}
+
+priv fn resolve_category(mut list: TodoList, choice: CategoryChoice) -> Option<str> needs { std.sys.Random } fails { TodoError } {
+    match choice {
+        .Uncategorized => .None,
+        .Existing { id } => {
+            if list.find_category(id) is .None { fail .UnknownCategory }
+            .Some(id.clone())
+        }
+        .Titled { title } => {
+            let clean_title = sanitize(title)
+            if clean_title.is_empty() { return .None }
+            if find_titled(list.categories, clean_title) is .Some(category) { return .Some(category.id.clone()) }
+            let id = new_identifier()?
+            list.categories.push(Category { id: id.clone(), title: clean_title, subcategories: [] })
+            .Some(id)
+        }
+    }
+}
+
+priv fn category_position(list: TodoList, category_id: Option<str>) -> u64 fails { TodoError } {
+    for index in 0..list.categories.len() {
+        if list.categories[index].id == (category_id ?? "") { return index }
+    }
+    fail .SubcategoryWithoutCategory
+}
+
+priv fn resolve_subcategory(mut list: TodoList, category_id: Option<str>, choice: SubcategoryChoice) -> Option<str> needs { std.sys.Random } fails { TodoError } {
+    match choice {
+        .Unspecified => .None,
+        .Existing { id } => {
+            let index = category_position(list, category_id)?
+            for subcategory in list.categories[index].subcategories {
+                if subcategory.id == id { return .Some(id.clone()) }
+            }
+            fail .UnknownSubcategory
+        }
+        .Titled { title } => {
+            let clean_title = sanitize(title)
+            if clean_title.is_empty() { return .None }
+            let index = category_position(list, category_id)?
+            for subcategory in list.categories[index].subcategories {
+                if std.text.eq_fold(subcategory.title, clean_title) { return .Some(subcategory.id.clone()) }
+            }
+            let id = new_identifier()?
+            list.categories[index].subcategories.push(Subcategory { id: id.clone(), title: clean_title })
+            .Some(id)
+        }
+    }
+}
+
+pub fn TodoList.add(mut list: TodoList, text: str, category: CategoryChoice, subcategory: SubcategoryChoice, today: str) -> TodoItem needs { std.sys.Random } fails { TodoError } {
+    let cleaned = clean_text(text)?
+    let category_id = resolve_category(mut list, category)?
+    let subcategory_id = resolve_subcategory(mut list, category_id, subcategory)?
+    let item = TodoItem {
+        id: list.next_id,
+        text: cleaned,
+        created_on: today.clone(),
+        completed_on: .None,
+        planned_for: .None,
+        category_id,
+        subcategory_id,
+    }
+    list.next_id += 1
+    list.items.push(item.clone())
+    item
+}
+
+pub fn TodoList.plan(mut list: TodoList, id: u64, day: str) -> TodoItem fails { TodoError } {
+    let index = position_of(list, id)?
+    list.items[index].planned_for = .Some(day.clone())
+    list.items[index].clone()
+}
+
+pub fn TodoList.set_done(mut list: TodoList, id: u64, is_done: bool, today: str) -> TodoItem fails { TodoError } {
+    let index = position_of(list, id)?
+    if !is_done {
+        list.items[index].completed_on = .None
+    } else if !list.items[index].is_done() {
+        list.items[index].completed_on = .Some(today.clone())
+    }
+    list.items[index].clone()
+}
+
+pub fn TodoList.remove(mut list: TodoList, id: u64) -> TodoItem fails { TodoError } {
+    let index = position_of(list, id)?
+    list.items.remove(index) catch { NotFound { .. } => fail TodoError.UnknownItem { id } }
+}
+
+pub fn TodoList.prune_categories(mut list: TodoList) {
+    let used: Vec<Category> = []
+    for category in list.categories {
+        let members = list.items.filter { item => (item.category_id ?? "") == category.id }
+        if !members.is_empty() {
+            let kept = category.clone()
+            kept.subcategories = category.subcategories.filter { subcategory =>
+                members.any { item => (item.subcategory_id ?? "") == subcategory.id }
+            }
+            used.push(kept)
+        }
+    }
+    list.categories = used
+}
+
+pub fn TodoList.first_day(list: TodoList, today: str) -> str {
+    let earliest = today.clone()
+    for item in list.items { earliest = std.num.min(earliest, item.starts_on(today)) }
+    earliest
+}
+
+pub fn TodoList.items_for(list: TodoList, day: str, today: str) -> Vec<TodoItem> {
+    let shown = list.items.filter { item => item.starts_on(today) <= day && (item.finished_on(today) ?? day) >= day }
+    for index in 0..shown.len() {
+        if (shown[index].finished_on(today) ?? day) > day { shown[index].completed_on = .None }
+    }
+    shown
+}
+
+pub fn TodoList.groups_for(list: TodoList, day: str, today: str) -> Vec<ItemGroup> {
+    let items = list.items_for(day, today)
+    let groups: Vec<ItemGroup> = []
+    let uncategorized = items.filter { item => list.category_of(item).is_none() }
+    if !uncategorized.is_empty() { groups.push(ItemGroup { title: .None, items: uncategorized, subgroups: [] }) }
+    for category in list.categories {
+        let members = items.filter { item => (item.category_id ?? "") == category.id }
+        if !members.is_empty() {
+            let subgroups: Vec<ItemSubgroup> = []
+            for subcategory in category.subcategories {
+                let nested = members.filter { item => (item.subcategory_id ?? "") == subcategory.id }
+                if !nested.is_empty() { subgroups.push(ItemSubgroup { title: subcategory.title.clone(), items: nested }) }
+            }
+            let direct = members.filter { item => list.subcategory_of(item).is_none() }
+            groups.push(ItemGroup { title: .Some(category.title.clone()), items: direct, subgroups })
+        }
+    }
+    groups
+}

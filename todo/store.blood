@@ -1,0 +1,81 @@
+namespace deskmate.todo
+
+priv const LOCK_TIMEOUT_SECONDS: i64 = 5
+
+pub enum TodoChange {
+    Add { text: str, category: CategoryChoice, subcategory: SubcategoryChoice, day: Option<str> },
+    SetDone { id: u64, is_done: bool },
+    Remove { id: u64 },
+}
+
+pub struct ChangedItem {
+    pub item: TodoItem
+    pub category: Option<Category>
+    pub subcategory: Option<Subcategory>
+}
+
+pub fn data_path() -> str needs { std.sys.Env } fails { TodoError } {
+    let configured = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let data_home = if std.path.is_abs(configured) {
+        configured
+    } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !std.path.is_abs(home) { fail .UnknownHome }
+        std.path.join(home, ".local/share")
+    }
+    std.path.join(data_home, "deskmate/todo.json")
+}
+
+pub fn local_at(instant: std.time.Timestamp) -> std.time.DateTime needs { std.sys.Clock } fails { TodoError } {
+    std.time.local(instant) catch { std.sys.IoError { .. } => fail TodoError.ClockFailed }
+}
+
+pub fn local_offset_at(instant: std.time.Timestamp) -> i64 needs { std.sys.Clock } fails { TodoError } {
+    std.sys.Clock.zone_offset(instant) catch { std.sys.IoError { .. } => fail TodoError.ClockFailed }
+}
+
+pub fn local_now() -> std.time.DateTime needs { std.sys.Clock } fails { TodoError } { local_at(std.sys.Clock.wall())? }
+
+pub fn load_list(path: str) -> TodoList needs { std.sys.Fs } fails { TodoError } {
+    try {
+        if !std.sys.Fs.exists(path)? { return TodoList.new() }
+        let list = std.json.decode<TodoList>(std.sys.Fs.read_text(path)?)?
+        if list.version != FORMAT_VERSION {
+            fail TodoError.UnreadableData { path: path.clone(), reason: "unsupported format version ${list.version}" }
+        }
+        list
+    } catch {
+        std.sys.IoError { kind, .. } => fail TodoError.UnreadableData { path: path.clone(), reason: "$kind" },
+        std.Malformed { .. } => fail TodoError.UnreadableData { path: path.clone(), reason: "not valid UTF-8" },
+        std.json.Bad { .. } => fail TodoError.UnreadableData { path: path.clone(), reason: "not a valid todo list" },
+        _ => ?,
+    }
+}
+
+pub fn change_list(path: str, change: TodoChange) -> ChangedItem needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TodoError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(LOCK_TIMEOUT_SECONDS))?
+        defer std.sys.Fs.Lock.release(move lock)
+        let list = load_list(path)?
+        let today = std.time.format_date(local_now()?.date)
+        let item = match change {
+            .Add { text, category, subcategory, day } => {
+                let intended = (day ?? today).clone()
+                if intended < today { fail TodoError.ReadOnlyDay }
+                let added = list.add(text, category, subcategory, today)?
+                if intended > today { list.plan(added.id, intended)? } else { added }
+            }
+            .SetDone { id, is_done } => list.set_done(id, is_done, today)?,
+            .Remove { id } => list.remove(id)?,
+        }
+        let category = list.category_of(item)
+        let subcategory = list.subcategory_of(item)
+        list.prune_categories()
+        deskmate.storage.replace_text(path, std.json.encode_pretty(list))?
+        ChangedItem { item, category, subcategory }
+    } catch {
+        std.sys.IoError { kind, .. } => fail TodoError.StorageFailed { path: path.clone(), reason: "$kind" },
+        _ => ?,
+    }
+}

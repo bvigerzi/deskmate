@@ -1,0 +1,112 @@
+namespace deskmate.todo
+
+priv const DATA_PATH: str = "/data/deskmate/todo.json"
+
+test "the data path prefers an absolute XDG_DATA_HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        assert data_path()? == "/home/ana/.local/share/deskmate/todo.json"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "relative")
+        assert data_path()? == "/home/ana/.local/share/deskmate/todo.json"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        assert data_path()? == DATA_PATH
+    }
+}
+
+test "a missing home directory is reported" {
+    provide { std.sys.Env.Test } {
+        assert match (try data_path()) { .Err(error) => error == TodoError.UnknownHome, .Ok(_) => false }
+    }
+}
+
+test "a missing file loads as an empty list" {
+    provide { std.sys.MemFs } {
+        assert load_list(DATA_PATH)?.items.len() == 0
+    }
+}
+
+test "changes persist between loads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let added = change_list(DATA_PATH, .Add { text: "Say \"hi\" wörld", category: .Uncategorized, subcategory: .Unspecified, day: .None })?.item
+        assert added.created_on == "1970-01-01"
+        let _ = change_list(DATA_PATH, .SetDone { id: added.id, is_done: true })?
+        let reloaded = load_list(DATA_PATH)?
+        assert reloaded.items[0].text == "Say \"hi\" wörld"
+        assert reloaded.items[0].is_done()
+        let _ = change_list(DATA_PATH, .Remove { id: added.id })?
+        assert load_list(DATA_PATH)?.items.len() == 0
+        assert load_list(DATA_PATH)?.next_id == 2
+    }
+}
+
+test "a corrupt file is reported and left untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/data/deskmate")?
+        std.sys.write_text(DATA_PATH, "{ not json")?
+        assert match (try load_list(DATA_PATH)) { .Err(_) => true, .Ok(_) => false }
+        assert match (try change_list(DATA_PATH, .Add { text: "New", category: .Uncategorized, subcategory: .Unspecified, day: .None })) { .Err(_) => true, .Ok(_) => false }
+        assert std.sys.Fs.read_text(DATA_PATH)? == "{ not json"
+    }
+}
+
+test "a file from a newer version is reported and left untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let newer = "{\"version\":2,\"next_id\":1,\"items\":[]}"
+        std.sys.Fs.make_dir_all("/data/deskmate")?
+        std.sys.write_text(DATA_PATH, newer)?
+        assert match (try change_list(DATA_PATH, .Add { text: "New", category: .Uncategorized, subcategory: .Unspecified, day: .None })) { .Err(_) => true, .Ok(_) => false }
+        assert std.sys.Fs.read_text(DATA_PATH)? == newer
+    }
+}
+
+test "a file without categories loads and accepts a categorized item" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let older = "{\"version\":1,\"next_id\":2,\"items\":[{\"id\":1,\"text\":\"Old\",\"created_on\":\"1970-01-01\",\"completed_on\":null}]}"
+        std.sys.Fs.make_dir_all("/data/deskmate")?
+        std.sys.write_text(DATA_PATH, older)?
+        assert load_list(DATA_PATH)?.items[0].category_id.is_none()
+        assert std.sys.Fs.read_text(DATA_PATH)? == older
+        let added = change_list(DATA_PATH, .Add { text: "New", category: .Titled { title: "Work" }, subcategory: .Unspecified, day: .None })?
+        assert added.category.is_some() && added.item.category_id.is_some()
+        let reloaded = load_list(DATA_PATH)?
+        assert reloaded.items.len() == 2 && reloaded.items[0].text == "Old" && reloaded.categories.len() == 1
+        assert std.json.decode<TodoList>(std.sys.Fs.read_text(DATA_PATH)?)?.version == 1
+    }
+}
+
+test "removing the last item of a category removes the category" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let added = change_list(DATA_PATH, .Add { text: "One", category: .Titled { title: "Work" }, subcategory: .Unspecified, day: .None })?
+        assert change_list(DATA_PATH, .Remove { id: added.item.id })?.category.is_some()
+        assert load_list(DATA_PATH)?.categories.is_empty()
+    }
+}
+
+test "a file without sub-categories loads and accepts one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let older = "{\"version\":1,\"next_id\":2,\"categories\":[{\"id\":\"work-id\",\"title\":\"Work\"}],\"items\":[{\"id\":1,\"text\":\"Old\",\"created_on\":\"1970-01-01\",\"completed_on\":null,\"category_id\":\"work-id\"}]}"
+        std.sys.Fs.make_dir_all("/data/deskmate")?
+        std.sys.write_text(DATA_PATH, older)?
+        assert load_list(DATA_PATH)?.categories[0].subcategories.is_empty()
+        let added = change_list(DATA_PATH, .Add { text: "New", category: .Existing { id: "work-id" }, subcategory: .Titled { title: "Website" }, day: .None })?
+        assert added.subcategory.is_some()
+        let reloaded = load_list(DATA_PATH)?
+        assert reloaded.version == 1 && reloaded.categories[0].subcategories.len() == 1
+        assert change_list(DATA_PATH, .Remove { id: added.item.id })?.subcategory.is_some()
+        assert load_list(DATA_PATH)?.categories[0].subcategories.is_empty()
+    }
+}
+
+test "an item can be planned for a later day but not a past one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        let planned = change_list(DATA_PATH, .Add { text: "Later", category: .Uncategorized, subcategory: .Unspecified, day: .Some("1970-01-05") })?.item
+        assert planned.created_on == "1970-01-02" && (planned.planned_for ?? "") == "1970-01-05"
+        let current = change_list(DATA_PATH, .Add { text: "Now", category: .Uncategorized, subcategory: .Unspecified, day: .Some("1970-01-02") })?.item
+        assert current.planned_for.is_none()
+        assert match (try change_list(DATA_PATH, .Add { text: "Past", category: .Titled { title: "Work" }, subcategory: .Unspecified, day: .Some("1970-01-01") })) { .Err(error) => error == TodoError.ReadOnlyDay, .Ok(_) => false }
+        let list = load_list(DATA_PATH)?
+        assert list.items.len() == 2 && list.categories.is_empty()
+        assert (list.items[0].planned_for ?? "") == "1970-01-05"
+    }
+}

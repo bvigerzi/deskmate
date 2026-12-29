@@ -1,0 +1,201 @@
+namespace deskmate.todo
+
+priv const CLOCK_HINT_COLUMNS: u16 = 67
+priv const CONFIRM_CHOICES: str = "  y yes   n no"
+
+pub enum ScreenFocus {
+    Items,
+    Local,
+    Clock { zone: str },
+}
+
+priv fn clock_index(clocks: Vec<deskmate.timezone.WorldClock>, zone: str) -> Option<u64> {
+    for index in 0..clocks.len() {
+        if clocks[index].zone == zone { return .Some(index) }
+    }
+    .None
+}
+
+priv fn is_place_shown(clocks: Vec<deskmate.timezone.WorldClock>, place: deskmate.timezone.PlaceOption) -> bool {
+    clocks.any { clock => clock.zone == place.zone || clock.name == place.name }
+}
+
+priv fn focused_clock(state: ScreenState) -> Option<u64> {
+    if state.focus is .Clock { zone } { clock_index(state.clocks, zone) } else { .None }
+}
+
+priv fn focus_clock(mut state: ScreenState, index: u64) {
+    if state.clocks.is_empty() {
+        state.focus = .Local
+        return
+    }
+    state.focused_index = std.num.min(index, state.clocks.len() - 1)
+    state.focus = .Clock { zone: state.clocks[state.focused_index].zone.clone() }
+}
+
+priv fn settle_focus(mut state: ScreenState) {
+    if !(state.focus is .Clock { .. }) { return }
+    if focused_clock(state) is .Some(index) {
+        state.focused_index = index
+        return
+    }
+    if state.mode is .ConfirmingClockDelete { state.mode = .Browsing }
+    let index = state.focused_index
+    focus_clock(mut state, index)
+}
+
+priv fn change_clocks(mut state: ScreenState, change: deskmate.timezone.PlaceChange) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let place = deskmate.timezone.change_places(deskmate.timezone.path_beside(state.path), change)?
+        state.refresh()
+        if change is .Add { .. } {
+            if clock_index(state.clocks, place.zone) is .Some(index) { focus_clock(mut state, index) }
+        }
+    } catch {
+        error => {
+            state.change_problem = error.message()
+            state.refresh()
+        }
+    }
+}
+
+priv fn update_matches(mut state: ScreenState) {
+    state.place_matches = deskmate.timezone.search_options(state.place_options, state.place_input.text())
+    state.place_cursor = 0
+}
+
+priv fn start_searching(mut state: ScreenState) needs { std.sys.Fs, std.sys.Clock } {
+    state.place_input.clear()
+    state.mode = .SearchingPlaces
+    state.place_options = []
+    state.place_problem = ""
+    try {
+        state.place_options = deskmate.timezone.load_options(std.sys.Clock.wall())?
+    } catch {
+        error => { state.place_problem = error.message() }
+    }
+    update_matches(mut state)
+}
+
+priv fn edit_search(mut state: ScreenState, event: terminal.Event, received: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    let previous = state.place_input.text()
+    match event {
+        .Key { code, mods, kind, .. } => match state.place_input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => {
+                if state.place_cursor < state.place_matches.len() {
+                    let zone = state.place_matches[state.place_cursor].zone.clone()
+                    state.mode = .Browsing
+                    change_clocks(mut state, .Add { query: zone })
+                }
+                return
+            }
+            .Cancel => {
+                state.mode = .Browsing
+                return
+            }
+            _ => {}
+        },
+        .Paste { span } => paste_into(mut state.place_input, span, received),
+        _ => {}
+    }
+    if state.place_input.text() != previous { update_matches(mut state) }
+}
+
+priv fn handle_searching(mut state: ScreenState, event: terminal.Event, received: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    if is_key(event, terminal.KEY_DOWN) {
+        state.place_cursor = std.num.min(state.place_cursor + 1, state.place_matches.len().saturating_sub(1))
+    } else if is_key(event, terminal.KEY_UP) {
+        state.place_cursor = state.place_cursor.saturating_sub(1)
+    } else {
+        edit_search(mut state, event, received)
+    }
+}
+
+priv fn handle_confirming_clock(mut state: ScreenState, event: terminal.Event) needs { std.sys.Fs, std.sys.Clock } {
+    if is_key(event, 'y') {
+        state.mode = .Browsing
+        if state.focus is .Clock { zone } { change_clocks(mut state, .Delete { query: zone.clone() }) }
+    } else if is_key(event, 'n') || is_key(event, terminal.KEY_ESCAPE) {
+        state.mode = .Browsing
+    }
+}
+
+priv fn handle_browsing_clocks(mut state: ScreenState, event: terminal.Event) needs { std.sys.Fs, std.sys.Clock } {
+    let focused = focused_clock(state)
+    if is_key(event, 'a') {
+        start_searching(mut state)
+    } else if is_key(event, 'd') {
+        if focused.is_some() { state.mode = .ConfirmingClockDelete }
+    } else if is_key(event, terminal.KEY_UP) {
+        if focused is .Some(index) {
+            if index == 0 { state.focus = .Local } else { focus_clock(mut state, index - 1) }
+        }
+    } else if is_key(event, terminal.KEY_DOWN) {
+        let next = if focused is .Some(index) { index + 1 } else { 0 }
+        if next < state.clocks.len() {
+            focus_clock(mut state, next)
+        } else {
+            state.focus = .Items
+            select_index(mut state, 0)
+        }
+    }
+}
+
+priv fn visible_clock_count(state: ScreenState, available: u64) -> u64 {
+    let count = std.num.min(state.clocks.len(), available.saturating_sub(MINIMUM_LIST_ROWS))
+    if count == 0 && focused_clock(state).is_some() { 1 } else { count }
+}
+
+priv fn scroll_clocks(mut state: ScreenState, count: u64) {
+    if focused_clock(state) is .Some(index) {
+        if index < state.first_visible_clock { state.first_visible_clock = index }
+        if index >= state.first_visible_clock + count { state.first_visible_clock = index + 1 - count }
+    }
+    state.first_visible_clock = std.num.min(state.first_visible_clock, state.clocks.len().saturating_sub(count))
+}
+
+priv fn draw_places(state: ScreenState, capacity: u64, mut view: tui.View<ScreenMessage>) {
+    let accent = view.theme.accent.foreground
+    let quiet = view.theme.quiet.foreground
+    if !state.place_problem.is_empty() {
+        view.text_untrusted(state.place_problem, .{ foreground: view.theme.danger.foreground })
+        return
+    }
+    if state.place_matches.is_empty() {
+        view.text("No match. Try a country or a larger city nearby.", .{ foreground: quiet })
+        return
+    }
+    let start = (state.place_cursor + 1).saturating_sub(capacity)
+    for index in start..std.num.min(start + capacity, state.place_matches.len()) {
+        let place = state.place_matches[index].clone()
+        let is_selected = index == state.place_cursor
+        let background = if is_selected { view.theme.selected } else { ui.tokens.PackedColor.default() }
+        let title = if place.country.is_empty() { place.city.clone() } else { "${place.city}, ${place.country}" }
+        let marker = if is_place_shown(state.clocks, place) { "  added" } else { "" }
+        view.row(tui.Box { width: .Fill, background }) { mut view =>
+            view.text(if is_selected { "› " } else { "  " }, .{ foreground: accent })
+            view.row(tui.Box { width: .Fill, clip: true }) { mut view =>
+                view.text_untrusted(title)
+            }
+            view.text(marker, .{ foreground: accent })
+            view.text("  ${place.offset}", .{ foreground: quiet })
+        }
+    }
+}
+
+priv fn delete_question(state: ScreenState, columns: u16) -> str {
+    let name = if focused_clock(state) is .Some(index) { state.clocks[index].name.clone() } else { "" }
+    let question = "Delete $name?$CONFIRM_CHOICES"
+    if question.len() + SIDE_PADDING <= columns.to_u64() { question } else { "Delete this time zone?$CONFIRM_CHOICES" }
+}
+
+priv fn clock_hints(can_delete: bool, columns: u16) -> str {
+    let is_narrow = columns < CLOCK_HINT_COLUMNS
+    if can_delete {
+        if is_narrow { "↑↓  a add zone  d delete zone  q quit" } else { "←→ day   ↑↓ move   a add time zone   d delete time zone   q quit" }
+    } else if is_narrow {
+        "↑↓ move   a add time zone   q quit"
+    } else {
+        "←→ day   ↑↓ move   a add time zone   q quit"
+    }
+}

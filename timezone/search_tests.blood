@@ -1,0 +1,131 @@
+namespace deskmate.timezone
+
+priv fn option(city: str, country: str, country_code: str, zone: str) -> PlaceOption {
+    PlaceOption {
+        zone: zone.clone(),
+        name: city.clone(),
+        city: city.clone(),
+        country: country.clone(),
+        country_code: country_code.clone(),
+        offset: "UTC+0",
+    }
+}
+
+priv fn sample_options() -> Vec<PlaceOption> {
+    [
+        option("Adak", "United States", "US", "America/Adak"),
+        option("Amsterdam", "Netherlands", "NL", "Europe/Amsterdam"),
+        option("Indianapolis", "United States", "US", "America/Indiana/Indianapolis"),
+        option("Kolkata", "India", "IN", "Asia/Kolkata"),
+        option("Kyiv", "Ukraine", "UA", "Europe/Kyiv"),
+        option("London", "Britain (UK)", "GB", "Europe/London"),
+        option("New York", "United States", "US", "America/New_York"),
+        option("Seoul", "Korea (South)", "KR", "Asia/Seoul"),
+        option("Tokyo", "Japan", "JP", "Asia/Tokyo"),
+        option("UTC", "", "", "UTC"),
+        option("York Factory", "Canada", "CA", "America/York_Factory"),
+    ]
+}
+
+priv fn found_cities(query: str) -> str {
+    let cities: Vec<str> = []
+    for found in search_options(sample_options(), query) { cities.push(found.city.clone()) }
+    std.text.join(cities, ", ")
+}
+
+test "a search matches city, country, code and zone name without regard to case" {
+    for query in ["tokyo", "TOK", "japan", "jp", "Asia/Tokyo", "asia/tok", "  tokyo "] { assert found_cities(query) == "Tokyo" }
+    assert found_cities("new_york") == "New York"
+    assert found_cities("utc") == "UTC"
+    assert found_cities("atlantis") == ""
+}
+
+test "a blank search keeps every place" {
+    assert search_options(sample_options(), " ").len() == sample_options().len()
+}
+
+test "names that start with the text come before later words and inner text" {
+    assert found_cities("york") == "York Factory, New York"
+    assert found_cities("ko") == "Kolkata, Seoul"
+    assert found_cities("ondon") == "London"
+}
+
+test "a whole name or country code comes first" {
+    assert found_cities("in").starts_with("Kolkata, Indianapolis")
+    assert found_cities("india") == "Kolkata, Indianapolis"
+}
+
+test "a region in the zone name does not bury matching cities" {
+    assert found_cities("am").starts_with("Amsterdam, ")
+}
+
+test "countries are found by their everyday names" {
+    for query in ["south korea", "korea south", "Korea (South)"] { assert found_cities(query) == "Seoul" }
+    assert found_cities("uk") == "London, Kyiv"
+    assert found_cities("united states") == "Adak, Indianapolis, New York"
+}
+
+test "options come from the system tables with current offsets" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let options = load_options(at_seconds(SPRING_CHANGE_2026))?
+        let descriptions: Vec<str> = []
+        for place in options { descriptions.push("${place.city}|${place.country}|${place.offset}") }
+        assert std.text.join(descriptions, "\n") == "Berlin|Germany|UTC+1\nBusingen|Germany|UTC+1\nDetroit|United States|UTC-4\nLondon|Britain (UK)|UTC+0\nNew York|United States|UTC-4\nPhoenix|United States|UTC-7\nTokyo|Japan|UTC+9\nUTC||UTC+0"
+    }
+}
+
+test "zones without data are left out and missing tables are reported" {
+    provide { std.sys.MemFs } {
+        assert match (try load_options(at_seconds(NEW_YEAR_2026))) { .Err(TimezoneError.MissingZoneData { .. }) => true, _ => false }
+        install_zones()?
+        std.sys.Fs.remove("/usr/share/zoneinfo/Asia/Tokyo")?
+        for place in load_options(at_seconds(NEW_YEAR_2026))? { assert place.city != "Tokyo" }
+    }
+}
+
+test "accents, apostrophes, hyphens and ampersands do not matter" {
+    let options: Vec<PlaceOption> = [
+        option("Abidjan", "Côte d’Ivoire", "CI", "Africa/Abidjan"),
+        option("Mariehamn", "Åland Islands", "AX", "Europe/Mariehamn"),
+        option("Port-au-Prince", "Haiti", "HT", "America/Port-au-Prince"),
+        option("Port of Spain", "Trinidad & Tobago", "TT", "America/Port_of_Spain"),
+        option("Reunion", "Réunion", "RE", "Indian/Reunion"),
+    ]
+    let searches: Vec<(str, str)> = [
+        ("cote d'ivoire", "Abidjan"),
+        ("Côte d’Ivoire", "Abidjan"),
+        ("aland", "Mariehamn"),
+        ("port au prince", "Port-au-Prince"),
+        ("port-au-prince", "Port-au-Prince"),
+        ("trinidad and tobago", "Port of Spain"),
+        ("reunion", "Reunion"),
+        ("re\u{301}union", "Reunion"),
+    ]
+    for (query, city) in searches {
+        let found = search_options(options, query)
+        assert found.len() == 1 && found[0].city == city
+    }
+}
+
+test "options carry the name the clock would get" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let names: Vec<str> = []
+        for place in load_options(at_seconds(NEW_YEAR_2026))? { names.push(place.name.clone()) }
+        assert std.text.join(names, ", ") == "Germany, Germany, Detroit, Britain (UK), New York, Phoenix, Japan, UTC"
+    }
+}
+
+test "an unreadable zone does not stop others in its country from being added" {
+    provide { std.sys.MemFs } {
+        install_zones()?
+        let now = at_seconds(NEW_YEAR_2026)
+        std.sys.write_text("/usr/share/zoneinfo/America/Phoenix", "broken")?
+        assert find_place("America/New_York", now)? == Place { zone: "America/New_York", name: "New York" }
+        assert find_place("Detroit", now)?.name == "Detroit"
+        assert match (try find_place("Phoenix", now)) { .Err(error) => error == TimezoneError.MissingZoneData { zone: "America/Phoenix" }, .Ok(_) => false }
+        std.sys.write_text("/usr/share/zoneinfo/Asia/Tokyo", "broken")?
+        assert match (try find_place("Japan", now)) { .Err(error) => error == TimezoneError.MissingZoneData { zone: "Asia/Tokyo" }, .Ok(_) => false }
+    }
+}

@@ -1,0 +1,50 @@
+namespace deskmate.timezone
+
+@derive(std.Json)
+pub struct WorldClock {
+    pub zone: str
+    pub name: str
+    pub utc_offset: Option<str>
+    pub is_daylight_saving: bool
+    pub date: Option<str>
+    pub time: Option<str>
+    pub weekday: Option<str>
+}
+
+pub fn read_clock(place: Place, now: std.time.Timestamp) -> WorldClock needs { std.sys.Fs } {
+    let clock = WorldClock {
+        zone: place.zone.clone(),
+        name: place.name.clone(),
+        utc_offset: .None,
+        is_daylight_saving: false,
+        date: .None,
+        time: .None,
+        weekday: .None,
+    }
+    let .Ok(rules) = (try load_zone(place.zone)) else { return clock }
+    let current = rules.offset_at(unix_seconds(now))
+    let local = rules.date_time_at(now)
+    clock.utc_offset = .Some(offset_label(current.offset_secs.to_i64()))
+    clock.is_daylight_saving = current.is_dst
+    clock.date = .Some(std.time.format_date(local.date))
+    clock.time = .Some(std.time.format_civil(local, "%H:%M"))
+    clock.weekday = .Some(std.time.format_civil(local, "%a"))
+    clock
+}
+
+pub fn read_clocks(path: str, now: std.time.Timestamp) -> Vec<WorldClock> needs { std.sys.Fs } fails { TimezoneError } {
+    let clocks: Vec<WorldClock> = []
+    for place in load_places(path)?.places { clocks.push(read_clock(place, now)) }
+    clocks
+}
+
+pub fn WorldClock.label(clock: WorldClock) -> str {
+    let offset = clock.utc_offset.clone() ?? "no time zone data"
+    if clock.name == "UTC" { clock.name.clone() } else { "${clock.name} ($offset)" }
+}
+
+pub fn WorldClock.reading(clock: WorldClock, home_date: str) -> str {
+    let time = clock.time.clone() ?? "--:--"
+    let is_other_day = clock.date.is_some() && (clock.date.clone() ?? "") != home_date
+    if is_other_day { "${clock.weekday.clone() ?? ""} $time" } else { time }
+}

@@ -1,0 +1,86 @@
+namespace deskmate.timezone
+
+pub const FORMAT_VERSION: u64 = 1
+priv const SECONDS_PER_HOUR: i64 = 3600
+priv const SECONDS_PER_MINUTE: i64 = 60
+priv const NANOSECONDS_PER_SECOND: i64 = 1000000000
+
+@derive(Eq, Show)
+pub enum TimezoneError {
+    EmptyPlace,
+    UnknownPlace { place: str },
+    AmbiguousPlace { country: str, choices: str },
+    SeveralMatches { place: str, choices: str },
+    NotConfigured { place: str },
+    MissingZoneData { zone: str },
+    UnreadableData { path: str, reason: str },
+    StorageFailed { path: str, reason: str },
+    ClockFailed,
+}
+
+pub fn TimezoneError.message(error: TimezoneError) -> str {
+    match error {
+        .EmptyPlace => "name a country, city or time zone such as Japan, New York or Asia/Tokyo",
+        .UnknownPlace { place } => "no time zone found for $place; try a country, a major city or a name such as Asia/Tokyo",
+        .AmbiguousPlace { country, choices } => "$country has several time zones; add one of: $choices",
+        .SeveralMatches { place, choices } => "$place matches several places; add one of: $choices",
+        .NotConfigured { place } => "$place is not one of your time zones",
+        .MissingZoneData { zone } => "cannot read the system time zone data for $zone",
+        .UnreadableData { path, reason } => "cannot read $path: $reason (the file was left unchanged)",
+        .StorageFailed { path, reason } => "cannot access $path: $reason",
+        .ClockFailed => "cannot read the local time",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Place {
+    pub zone: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct PlaceList {
+    pub version: u64
+    pub places: Vec<Place>
+}
+
+pub fn PlaceList.new() -> PlaceList { PlaceList { version: FORMAT_VERSION, places: [] } }
+
+pub fn city_name(zone: str) -> str {
+    let segments = zone.split("/")
+    segments[segments.len() - 1].replace("_", " ")
+}
+
+pub fn PlaceList.add(mut list: PlaceList, place: Place) -> Place {
+    for existing in list.places {
+        if existing.zone == place.zone || existing.name == place.name { return existing.clone() }
+    }
+    list.places.push(place.clone())
+    place.clone()
+}
+
+pub fn PlaceList.delete(mut list: PlaceList, query: str) -> Place fails { TimezoneError } {
+    for index in 0..list.places.len() {
+        let candidate = list.places[index].clone()
+        if matches_name(candidate.name, query) || matches_name(candidate.zone, query) || matches_name(city_name(candidate.zone), query) {
+            list.places.remove(index) catch { NotFound { .. } => fail TimezoneError.NotConfigured { place: query.clone() } }
+            return candidate
+        }
+    }
+    fail .NotConfigured { place: query.clone() }
+}
+
+pub fn matches_name(name: str, query: str) -> bool {
+    std.text.eq_fold(name.replace("_", " "), query.replace("_", " "))
+}
+
+pub fn unix_seconds(instant: std.time.Timestamp) -> i64 { std.i64.div_floor(instant.ns, NANOSECONDS_PER_SECOND) }
+
+pub fn offset_label(offset_seconds: i64) -> str {
+    let sign = if offset_seconds < 0 { "-" } else { "+" }
+    let distance = if offset_seconds < 0 { 0 - offset_seconds } else { offset_seconds }
+    let hours = distance / SECONDS_PER_HOUR
+    let minutes = distance % SECONDS_PER_HOUR / SECONDS_PER_MINUTE
+    let padding = if minutes < 10 { "0" } else { "" }
+    if minutes == 0 { "UTC$sign$hours" } else { "UTC$sign$hours:$padding$minutes" }
+}

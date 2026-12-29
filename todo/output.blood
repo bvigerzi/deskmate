@@ -1,0 +1,86 @@
+namespace deskmate.todo
+
+@derive(std.Json)
+priv struct CategoryReport {
+    id: str
+    title: str
+}
+
+@derive(std.Json)
+priv struct ItemReport {
+    id: u64
+    text: str
+    done: bool
+    created_on: str
+    completed_on: Option<str>
+    planned_for: Option<str>
+    category: Option<CategoryReport>
+    subcategory: Option<Subcategory>
+}
+
+@derive(std.Json)
+priv struct DayReport {
+    date: str
+    weekday: str
+    items: Vec<ItemReport>
+}
+
+priv fn report_item(item: TodoItem, category: Option<Category>, subcategory: Option<Subcategory>) -> ItemReport {
+    let category_report: Option<CategoryReport> = match category {
+        .Some(found) => .Some(CategoryReport { id: found.id.clone(), title: found.title.clone() }),
+        .None => .None,
+    }
+    ItemReport {
+        id: item.id,
+        text: item.text.clone(),
+        done: item.is_done(),
+        created_on: item.created_on.clone(),
+        completed_on: item.completed_on.clone(),
+        planned_for: item.planned_for.clone(),
+        category: category_report,
+        subcategory: subcategory.clone(),
+    }
+}
+
+pub fn item_text(item: TodoItem, today: str) -> str {
+    let checkbox = if item.is_done() { "[x]" } else { "[ ]" }
+    let start = item.starts_on(today)
+    let origin = if start == today { "" } else if start > today { " (planned for $start)" } else { " (since $start)" }
+    "${item.id} $checkbox ${item.text}$origin"
+}
+
+pub fn changed_text(changed: ChangedItem, today: str) -> str {
+    let nested = if changed.subcategory is .Some(subcategory) { ", sub-category ${subcategory.title}" } else { "" }
+    let suffix = if changed.category is .Some(category) { " (category ${category.title}$nested)" } else { "" }
+    "${item_text(changed.item, today)}$suffix"
+}
+
+pub fn item_json(changed: ChangedItem) -> str { std.json.encode(report_item(changed.item, changed.category, changed.subcategory)) }
+
+pub fn day_text(list: TodoList, date: std.time.Date) -> str {
+    let today = std.time.format_date(date)
+    let lines: Vec<str> = ["$today ${std.time.weekday_long(std.time.weekday(date))}"]
+    let groups = list.groups_for(today, today)
+    for index in 0..groups.len() {
+        if index > 0 { lines.push("---") }
+        if groups[index].title is .Some(title) { lines.push(title.clone()) }
+        for item in groups[index].items { lines.push(item_text(item, today)) }
+        for subgroup in groups[index].subgroups {
+            lines.push("  ${subgroup.title}")
+            for item in subgroup.items { lines.push(item_text(item, today)) }
+        }
+    }
+    if groups.is_empty() { lines.push("No items for today.") }
+    std.text.join(lines, "\n")
+}
+
+pub fn day_json(list: TodoList, date: std.time.Date) -> str {
+    let today = std.time.format_date(date)
+    let reports: Vec<ItemReport> = []
+    for item in list.items_for(today, today) { reports.push(report_item(item, list.category_of(item), list.subcategory_of(item))) }
+    std.json.encode(DayReport {
+        date: today,
+        weekday: std.time.weekday_long(std.time.weekday(date)),
+        items: reports,
+    })
+}

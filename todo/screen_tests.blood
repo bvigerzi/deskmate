@@ -1,0 +1,753 @@
+namespace deskmate.todo
+
+priv const SCREEN_PATH: str = "/data/todo.json"
+
+priv fn screen_with(texts: Vec<str>) -> ScreenState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TodoError } {
+    for text in texts { let _ = change_list(SCREEN_PATH, .Add { text: text.clone(), category: .Uncategorized, subcategory: .Unspecified, day: .None })? }
+    let state = ScreenState.new(SCREEN_PATH, local_now()?)
+    state.refresh()
+    state
+}
+
+priv fn press(mut state: ScreenState, code: u32) -> tui.Action needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let action = handle_event(mut state, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"")
+    state.refresh()
+    action
+}
+
+priv fn type_text(mut state: ScreenState, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for code in text.chars() { let _ = press(mut state, code) }
+}
+
+priv fn rendered(mut state: ScreenState, columns: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<ScreenMessage>(columns, rows)
+    app.draw { mut view => draw_screen(mut state, mut view) }
+    app.text()
+}
+
+test "the header shows the date on the left and the time on the right" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        let app = tui.TestApp.new<ScreenMessage>(60, 10)
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.row(0).starts_with(" Thu, 1 Jan ")
+        assert app.row(0).ends_with("Local (UTC+0)  00:00")
+        assert app.contains("Nothing to do yet")
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        state.refresh()
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.row(0).ends_with("00:01")
+    }
+}
+
+priv layer MelbourneSummerClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1798520700000000000 } }
+    fn zone_offset(_instant: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 39600 }
+    fn sleep(_duration: std.time.Duration) {}
+}
+
+test "the local time is labelled with its current offset at every width" {
+    provide { std.sys.MemFs, MelbourneSummerClock, std.sys.Random.Live } {
+        let state = screen_with([])?
+        let wide = tui.TestApp.new<ScreenMessage>(120, 10)
+        wide.draw { mut view => draw_screen(mut state, mut view) }
+        assert wide.row(0).starts_with(" Tue, 29 Dec ")
+        assert wide.row(0).ends_with("Local (UTC+11)  16:05")
+        let narrow = tui.TestApp.new<ScreenMessage>(40, 10)
+        narrow.draw { mut view => draw_screen(mut state, mut view) }
+        assert narrow.row(0).starts_with(" Tue, 29 Dec ")
+        assert narrow.row(0).ends_with(" UTC+11  16:05")
+    }
+}
+
+test "completed items are filled and struck through" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["Write report"])?
+        let app = tui.TestApp.new<ScreenMessage>(60, 10)
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.contains("☐ Write report")
+        assert press(mut state, ' ') is .Redraw
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.contains("☑ Write report")
+        assert app.ansi_str().contains("\x1b[2;9;")
+        assert load_list(SCREEN_PATH)?.items[0].is_done()
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert !load_list(SCREEN_PATH)?.items[0].is_done()
+    }
+}
+
+test "arrow keys move within the list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two"])?
+        assert state.selected_id == 1
+        let _ = press(mut state, terminal.KEY_UP)
+        assert state.selected_id == 1
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.selected_id == 2
+    }
+}
+
+test "long lists scroll to the selection" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["Item A", "Item B", "Item C", "Item D", "Item E", "Item F"])?
+        assert !rendered(mut state, 60, 7).contains("Item F")
+        for _ in 0..5u64 { let _ = press(mut state, terminal.KEY_DOWN) }
+        let bottom = rendered(mut state, 60, 7)
+        assert bottom.contains("› ☐ Item F") && !bottom.contains("Item A")
+        for _ in 0..5u64 { let _ = press(mut state, terminal.KEY_UP) }
+        assert rendered(mut state, 60, 7).contains("› ☐ Item A")
+    }
+}
+
+test "adding saves on enter, selects the item and treats q as text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        let _ = press(mut state, 'a')
+        type_text(mut state, "quick wörk")
+        assert rendered(mut state, 60, 10).contains("quick wörk")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert rendered(mut state, 60, 10).contains("New category (optional)")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert load_list(SCREEN_PATH)?.items[1].text == "quick wörk"
+        assert load_list(SCREEN_PATH)?.categories.is_empty()
+        assert state.selected_id == 2
+    }
+}
+
+test "escape cancels adding" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        let _ = press(mut state, 'a')
+        type_text(mut state, "Discard")
+        let _ = press(mut state, terminal.KEY_ESCAPE)
+        assert load_list(SCREEN_PATH)?.items.is_empty()
+        assert !rendered(mut state, 60, 10).contains("Discard")
+    }
+}
+
+test "pasted text reaches the input" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        let _ = press(mut state, 'a')
+        let _ = handle_event(mut state, .Paste { span: std.bytes.Span { off: 1, len: 6 } }, b"-pasted-")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = handle_event(mut state, .Paste { span: std.bytes.Span { off: 1, len: 6 } }, b"-Errand-")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert load_list(SCREEN_PATH)?.items[0].text == "pasted"
+        assert load_list(SCREEN_PATH)?.categories[0].title == "Errand"
+    }
+}
+
+test "deleting needs confirmation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two"])?
+        let _ = press(mut state, 'd')
+        assert rendered(mut state, 60, 10).contains("Delete")
+        let _ = press(mut state, 'n')
+        assert load_list(SCREEN_PATH)?.items.len() == 2
+        let _ = press(mut state, 'd')
+        let _ = press(mut state, 'y')
+        let remaining = load_list(SCREEN_PATH)?.items
+        assert remaining.len() == 1 && remaining[0].text == "Two"
+        assert state.selected_id == 2
+    }
+}
+
+test "a pending delete is dropped when the item disappears" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two"])?
+        let _ = press(mut state, 'd')
+        let _ = change_list(SCREEN_PATH, .Remove { id: 1 })?
+        state.refresh()
+        let _ = press(mut state, 'y')
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+    }
+}
+
+test "outside changes appear and keep the selected item" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two", "Three"])?
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = change_list(SCREEN_PATH, .Remove { id: 1 })?
+        let _ = change_list(SCREEN_PATH, .Add { text: "Four", category: .Uncategorized, subcategory: .Unspecified, day: .None })?
+        state.refresh()
+        assert state.selected_id == 2
+        assert rendered(mut state, 60, 10).contains("Four")
+    }
+}
+
+test "a carried over item shows its first day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["Book travel"])?
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        state.refresh()
+        assert rendered(mut state, 40, 10).contains("since 1 Jan")
+    }
+}
+
+test "a corrupt file is shown as a problem and keeps the last list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        std.sys.write_text(SCREEN_PATH, "broken")?
+        state.refresh()
+        let screen = rendered(mut state, 80, 10)
+        assert screen.contains("One") && screen.contains("cannot read")
+        let _ = press(mut state, ' ')
+        assert std.sys.Fs.read_text(SCREEN_PATH)? == "broken"
+    }
+}
+
+test "q and ctrl-c quit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        assert press(mut state, 'q') is .Quit
+        let _ = press(mut state, 'a')
+        assert handle_event(mut state, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"") is .Quit
+    }
+}
+
+priv fn add_to_category(text: str, title: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TodoError } {
+    let _ = change_list(SCREEN_PATH, .Add { text: text.clone(), category: .Titled { title: title.clone() }, subcategory: .Unspecified, day: .None })?
+}
+
+priv fn start_item(mut state: ScreenState, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = press(mut state, 'a')
+    type_text(mut state, text)
+    let _ = press(mut state, terminal.KEY_ENTER)
+}
+
+test "the first category is typed and shown as a bold title" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["Milk"])?
+        start_item(mut state, "Report")
+        type_text(mut state, "Work")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.selected_id == 2
+        let app = tui.TestApp.new<ScreenMessage>(40, 12)
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.row(2).contains("☐ Milk")
+        assert app.row(3).contains("───")
+        assert app.row(4).trim() == "Work"
+        assert app.row(5).contains("› ☐ Report")
+        assert app.ansi_str().contains("\x1b[1")
+    }
+}
+
+test "an existing category can be selected" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        add_to_category("Plumber", "Home")?
+        let state = screen_with([])?
+        start_item(mut state, "Paint")
+        let options = rendered(mut state, 40, 12)
+        assert options.contains("› No category") && options.contains("  Work") && options.contains("  Home") && options.contains("+ New category")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.categories.len() == 2
+        assert list.items[2].category_id == list.items[1].category_id
+    }
+}
+
+test "no category is preselected when categories exist" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        let state = screen_with([])?
+        start_item(mut state, "Milk")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert load_list(SCREEN_PATH)?.items[1].category_id.is_none()
+    }
+}
+
+test "a new category can be added beside existing ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        let state = screen_with([])?
+        start_item(mut state, "Plumber")
+        for _ in 0..5u64 { let _ = press(mut state, terminal.KEY_DOWN) }
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .ChoosingCategory
+        let _ = press(mut state, terminal.KEY_ENTER)
+        type_text(mut state, "Home")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.categories.len() == 2 && list.categories[1].title == "Home"
+        assert (list.items[1].category_id ?? "") == list.categories[1].id
+    }
+}
+
+test "escape steps back and keeps the item text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        let state = screen_with([])?
+        start_item(mut state, "Plumber")
+        let _ = press(mut state, terminal.KEY_ESCAPE)
+        assert state.mode is .Adding
+        assert rendered(mut state, 60, 10).contains("New item: Plumber")
+        let _ = press(mut state, terminal.KEY_ESCAPE)
+        assert state.mode is .Browsing
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+    }
+}
+
+test "the highlighted category stays put when others change the list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        add_to_category("Plumber", "Home")?
+        let state = screen_with([])?
+        start_item(mut state, "Paint")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = change_list(SCREEN_PATH, .Remove { id: 1 })?
+        state.refresh()
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.categories.len() == 1 && list.items[1].category_id == list.items[0].category_id
+    }
+}
+
+test "arrow keys follow the grouped order and scrolling keeps titles visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        add_to_category("Plumber", "Home")?
+        add_to_category("Invoice", "Work")?
+        let state = screen_with([])?
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.selected_id == 3
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.selected_id == 2
+        let bottom = rendered(mut state, 40, 7)
+        assert bottom.contains("Home") && bottom.contains("› ☐ Plumber") && !bottom.contains("Report")
+        let _ = press(mut state, terminal.KEY_UP)
+        let _ = press(mut state, terminal.KEY_UP)
+        let top = rendered(mut state, 40, 7)
+        assert top.contains("Work") && top.contains("› ☐ Report")
+    }
+}
+
+priv fn world_clock(name: str, offset: str, time: str) -> deskmate.timezone.WorldClock {
+    deskmate.timezone.WorldClock {
+        zone: name.clone(),
+        name: name.clone(),
+        utc_offset: .Some(offset.clone()),
+        is_daylight_saving: false,
+        date: .Some("1970-01-01"),
+        time: .Some(time.clone()),
+        weekday: .Some("Thu"),
+    }
+}
+
+test "extra clocks sit under the local time and leave room for the list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two", "Three"])?
+        state.clocks = [world_clock("Japan", "UTC+9", "09:00"), world_clock("Nepal", "UTC+5:45", "05:45")]
+        let app = tui.TestApp.new<ScreenMessage>(40, 12)
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.row(0).ends_with("00:00")
+        assert app.row(1).ends_with("Japan (UTC+9)  09:00")
+        assert app.row(2).ends_with("Nepal (UTC+5:45)  05:45")
+        assert app.row(3).contains("───")
+        let short = rendered(mut state, 40, 8)
+        assert short.contains("Japan") && !short.contains("Nepal")
+        assert short.contains("One") && short.contains("Three")
+        assert !rendered(mut state, 40, 7).contains("Japan")
+    }
+}
+
+test "clocks added by other commands appear while the view is open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        std.sys.write_text("/data/timezones.json", "{\"version\":1,\"places\":[{\"zone\":\"Asia/Tokyo\",\"name\":\"Japan\"}]}")?
+        state.refresh()
+        assert rendered(mut state, 60, 12).contains("Japan (no time zone data)")
+        std.sys.write_text("/data/timezones.json", "broken")?
+        state.refresh()
+        assert rendered(mut state, 80, 12).contains("cannot read /data/timezones.json")
+    }
+}
+
+priv fn add_to_subcategory(text: str, title: str, subtitle: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TodoError } {
+    let _ = change_list(SCREEN_PATH, .Add { text: text.clone(), category: .Titled { title: title.clone() }, subcategory: .Titled { title: subtitle.clone() }, day: .None })?
+}
+
+test "sub-categories are indented under their category without extra lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_subcategory("Footer", "Work", "Website")?
+        add_to_category("Report", "Work")?
+        add_to_category("Paint", "Home")?
+        let state = screen_with([])?
+        for columns in [40u16, 120] {
+            let app = tui.TestApp.new<ScreenMessage>(columns, 14)
+            app.draw { mut view => draw_screen(mut state, mut view) }
+            assert app.row(2).starts_with("   Work")
+            assert app.row(3).contains("☐ Report")
+            assert app.row(4).starts_with("     Website")
+            assert app.row(5).contains("☐ Footer")
+            assert app.row(6).contains("───")
+            assert app.row(7).starts_with("   Home")
+        }
+    }
+}
+
+test "arrow keys skip sub-category titles and the smallest list keeps the selection visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Paint", "Home")?
+        add_to_subcategory("Footer", "Work", "Website")?
+        let state = screen_with([])?
+        assert state.selected_id == 1
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.selected_id == 2
+        let bottom = rendered(mut state, 40, 7)
+        assert bottom.contains("› ☐ Footer") && bottom.contains("Website")
+        let _ = press(mut state, terminal.KEY_UP)
+        assert rendered(mut state, 40, 7).contains("› ☐ Paint")
+    }
+}
+
+test "a sub-category can be typed for a new category" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        start_item(mut state, "Footer")
+        type_text(mut state, "Work")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert load_list(SCREEN_PATH)?.categories.is_empty()
+        assert rendered(mut state, 40, 12).contains("Sub-category (optional): ")
+        type_text(mut state, "Website")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.categories[0].title == "Work" && list.categories[0].subcategories[0].title == "Website"
+        assert (list.items[0].subcategory_id ?? "") == list.categories[0].subcategories[0].id
+        assert state.mode is .Browsing && state.selected_id == 1
+    }
+}
+
+test "existing sub-categories are offered with none preselected" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_subcategory("Footer", "Work", "Website")?
+        let state = screen_with([])?
+        start_item(mut state, "Report")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let options = rendered(mut state, 40, 12)
+        assert options.contains("› No sub-category") && options.contains("  Website") && options.contains("+ New sub-category")
+        assert options.contains("Sub-category for: Report")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.items[1].category_id == list.items[0].category_id && list.items[1].subcategory_id.is_none()
+    }
+}
+
+test "an existing or a new sub-category can be selected" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_subcategory("Footer", "Work", "Website")?
+        let state = screen_with([])?
+        start_item(mut state, "Header")
+        for code in [terminal.KEY_DOWN, terminal.KEY_ENTER, terminal.KEY_DOWN, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        start_item(mut state, "Payroll")
+        for code in [terminal.KEY_DOWN, terminal.KEY_ENTER, terminal.KEY_DOWN, terminal.KEY_DOWN, terminal.KEY_ENTER, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        assert state.mode is .ChoosingSubcategory
+        let _ = press(mut state, terminal.KEY_ENTER)
+        type_text(mut state, "Finance")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.items[1].subcategory_id == list.items[0].subcategory_id
+        assert list.categories[0].subcategories.len() == 2
+        assert (list.items[2].subcategory_id ?? "") == list.categories[0].subcategories[1].id
+    }
+}
+
+test "typing an existing category title offers its sub-categories" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_subcategory("Footer", "Work", "Website")?
+        let state = screen_with([])?
+        start_item(mut state, "Header")
+        for code in [terminal.KEY_DOWN, terminal.KEY_DOWN, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        type_text(mut state, "work")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .ChoosingSubcategory
+        assert rendered(mut state, 40, 12).contains("Website")
+    }
+}
+
+test "escape from the sub-category step returns to where the category was picked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        start_item(mut state, "Footer")
+        type_text(mut state, "Work")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = press(mut state, terminal.KEY_ESCAPE)
+        assert state.mode is .NamingCategory && state.category_input.text() == "Work"
+        add_to_subcategory("Header", "Home", "Garden")?
+        let second = screen_with([])?
+        start_item(mut second, "Paint")
+        for code in [terminal.KEY_DOWN, terminal.KEY_ENTER, terminal.KEY_DOWN, terminal.KEY_DOWN, terminal.KEY_ENTER] { let _ = press(mut second, code) }
+        assert second.mode is .NamingSubcategory
+        let _ = press(mut second, terminal.KEY_ESCAPE)
+        assert second.mode is .ChoosingSubcategory
+        let _ = press(mut second, terminal.KEY_ESCAPE)
+        assert second.mode is .ChoosingCategory
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+    }
+}
+
+test "pasted text reaches the sub-category input" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        start_item(mut state, "Footer")
+        type_text(mut state, "Work")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = handle_event(mut state, .Paste { span: std.bytes.Span { off: 1, len: 7 } }, b"-Website-")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert load_list(SCREEN_PATH)?.categories[0].subcategories[0].title == "Website"
+    }
+}
+
+test "a category that disappears during the sub-category step keeps the item text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        add_to_category("Plumber", "Home")?
+        let state = screen_with([])?
+        start_item(mut state, "Footer")
+        for code in [terminal.KEY_DOWN, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        type_text(mut state, "Website")
+        let _ = change_list(SCREEN_PATH, .Remove { id: 1 })?
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .ChoosingCategory
+        let screen = rendered(mut state, 40, 12)
+        assert screen.contains("Category for: Footer") && screen.contains("that category no longer exists")
+        assert screen.contains("› No category")
+        for code in [terminal.KEY_DOWN, terminal.KEY_ENTER, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        let list = load_list(SCREEN_PATH)?
+        assert list.items.len() == 2 && list.items[1].text == "Footer"
+        assert list.items[1].category_id == list.items[0].category_id
+        assert !rendered(mut state, 40, 12).contains("no longer exists")
+    }
+}
+
+test "a typed category that disappears can be created again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        let state = screen_with([])?
+        start_item(mut state, "Footer")
+        for code in [terminal.KEY_DOWN, terminal.KEY_DOWN, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        type_text(mut state, "Work")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let _ = change_list(SCREEN_PATH, .Remove { id: 1 })?
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .NamingCategory && state.category_input.text() == "Work"
+        assert rendered(mut state, 40, 12).contains("that category no longer exists")
+        for code in [terminal.KEY_ENTER, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        let list = load_list(SCREEN_PATH)?
+        assert list.items.len() == 1 && list.items[0].text == "Footer" && list.categories[0].title == "Work"
+    }
+}
+
+test "the title field opens when the last category disappears during the sub-category step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        add_to_category("Report", "Work")?
+        let state = screen_with([])?
+        start_item(mut state, "Footer")
+        for code in [terminal.KEY_DOWN, terminal.KEY_ENTER] { let _ = press(mut state, code) }
+        let _ = change_list(SCREEN_PATH, .Remove { id: 1 })?
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert state.mode is .NamingCategory && state.category_input.text() == ""
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let list = load_list(SCREEN_PATH)?
+        assert list.items.len() == 1 && list.items[0].text == "Footer" && list.categories.is_empty()
+    }
+}
+
+priv fn pass_days(mut state: ScreenState, days: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(86400 * days))
+    state.refresh()
+}
+
+test "left and right move between days and only today is labelled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["Book travel"])?
+        pass_days(mut state, 2)
+        assert rendered(mut state, 60, 10).contains("Sat, 3 Jan  Today")
+        let _ = press(mut state, terminal.KEY_RIGHT)
+        let future = rendered(mut state, 60, 10)
+        assert future.contains("Sun, 4 Jan") && !future.contains("Today") && !future.contains("Read-only")
+        assert future.contains("☐ Book travel") && future.contains("since 1 Jan")
+        for _ in 0..2u64 { let _ = press(mut state, terminal.KEY_LEFT) }
+        let past = rendered(mut state, 60, 10)
+        assert past.contains("Fri, 2 Jan  Read-only") && !past.contains("Today")
+    }
+}
+
+test "moving back stops at the first day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        let _ = press(mut state, terminal.KEY_LEFT)
+        assert rendered(mut state, 60, 10).contains("Thu, 1 Jan  Today")
+        pass_days(mut state, 1)
+        for _ in 0..3u64 { let _ = press(mut state, terminal.KEY_LEFT) }
+        assert rendered(mut state, 60, 10).contains("Thu, 1 Jan  Read-only")
+    }
+}
+
+test "past days cannot be changed but can be scrolled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two"])?
+        let _ = press(mut state, ' ')
+        pass_days(mut state, 1)
+        let _ = press(mut state, terminal.KEY_LEFT)
+        let before = std.sys.Fs.read_text(SCREEN_PATH)?
+        let screen = rendered(mut state, 60, 10)
+        assert screen.contains("☑ One") && screen.contains("☐ Two")
+        assert !screen.contains("add") && !screen.contains("delete") && !screen.contains("toggle")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        assert state.selected_id == 2
+        let editing_keys: Vec<u32> = [' ', terminal.KEY_ENTER, 'd', 'y', 'a']
+        for code in editing_keys {
+            let _ = press(mut state, code)
+            assert state.mode is .Browsing
+        }
+        assert std.sys.Fs.read_text(SCREEN_PATH)? == before
+    }
+}
+
+test "adding on a future day plans the item for that day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        for _ in 0..2u64 { let _ = press(mut state, terminal.KEY_RIGHT) }
+        assert rendered(mut state, 60, 10).contains("Nothing planned yet")
+        start_item(mut state, "Call bank")
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let item = load_list(SCREEN_PATH)?.items[0].clone()
+        assert item.created_on == "1970-01-01" && (item.planned_for ?? "") == "1970-01-03"
+        let planned = rendered(mut state, 60, 10)
+        assert planned.contains("› ☐ Call bank") && !planned.contains("since")
+        let _ = press(mut state, terminal.KEY_LEFT)
+        assert !rendered(mut state, 60, 10).contains("Call bank")
+    }
+}
+
+test "ticking on a future day completes the item today and deleting removes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two"])?
+        let _ = press(mut state, terminal.KEY_RIGHT)
+        let _ = press(mut state, ' ')
+        assert (load_list(SCREEN_PATH)?.items[0].completed_on ?? "") == "1970-01-01"
+        assert !rendered(mut state, 60, 10).contains("One")
+        let _ = press(mut state, 'd')
+        let _ = press(mut state, 'y')
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+        let _ = press(mut state, terminal.KEY_LEFT)
+        assert rendered(mut state, 60, 10).contains("☑ One")
+    }
+}
+
+test "the screen follows midnight only while it shows today" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        pass_days(mut state, 1)
+        assert rendered(mut state, 60, 10).contains("Fri, 2 Jan  Today")
+        for _ in 0..2u64 { let _ = press(mut state, terminal.KEY_RIGHT) }
+        pass_days(mut state, 1)
+        assert state.day.day.to_u64() == 4
+        pass_days(mut state, 1)
+        assert rendered(mut state, 60, 10).contains("Sun, 4 Jan  Today")
+    }
+}
+
+test "a day that has passed during an edit is not changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        let _ = press(mut state, terminal.KEY_RIGHT)
+        start_item(mut state, "Late")
+        std.sys.Clock.Test.advance(std.time.seconds(86400 * 3))
+        let _ = press(mut state, terminal.KEY_ENTER)
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+        assert rendered(mut state, 60, 10).contains("past days are read-only")
+        for _ in 0..3u64 { let _ = press(mut state, terminal.KEY_RIGHT) }
+        let _ = press(mut state, 'd')
+        std.sys.Clock.Test.advance(std.time.seconds(86400 * 3))
+        let _ = press(mut state, 'y')
+        assert load_list(SCREEN_PATH)?.items.len() == 1
+        assert rendered(mut state, 60, 10).contains("past days are read-only")
+    }
+}
+
+test "an edit made just after midnight lands on the new day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        start_item(mut state, "Late")
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        let _ = press(mut state, terminal.KEY_ENTER)
+        let item = load_list(SCREEN_PATH)?.items[0].clone()
+        assert item.created_on == "1970-01-02" && item.planned_for.is_none()
+    }
+}
+
+test "an unreadable file still shows the right items for each day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One", "Two"])?
+        let _ = press(mut state, ' ')
+        std.sys.write_text(SCREEN_PATH, "broken")?
+        let _ = press(mut state, terminal.KEY_RIGHT)
+        let screen = rendered(mut state, 80, 10)
+        assert !screen.contains("One") && screen.contains("☐ Two") && screen.contains("cannot read")
+    }
+}
+
+test "left and right move the cursor while typing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with([])?
+        let _ = press(mut state, 'a')
+        type_text(mut state, "ac")
+        let _ = press(mut state, terminal.KEY_LEFT)
+        type_text(mut state, "b")
+        assert state.input.text() == "abc" && state.day == state.now.date
+    }
+}
+
+test "the day, its label and the time fit in 40 columns" {
+    provide { std.sys.MemFs, MelbourneSummerClock, std.sys.Random.Live } {
+        let state = screen_with([])?
+        assert rendered(mut state, 40, 10).contains("Tue, 29 Dec  Today")
+        for _ in 0..3u64 { let _ = press(mut state, terminal.KEY_RIGHT) }
+        let app = tui.TestApp.new<ScreenMessage>(40, 10)
+        app.draw { mut view => draw_screen(mut state, mut view) }
+        assert app.row(0).starts_with(" Fri, 1 Jan 2027 ") && app.row(0).ends_with("16:05")
+    }
+}
+
+test "a change problem stays visible when the key is released" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state = screen_with(["One"])?
+        std.sys.write_text(SCREEN_PATH, "broken")?
+        let _ = handle_event(mut state, .Key { code: ' ', mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert state.change_problem.contains("cannot read")
+        let _ = handle_event(mut state, .Key { code: ' ', mods: 0, kind: terminal.KEY_RELEASE }, b"")
+        assert state.change_problem.contains("cannot read")
+        let _ = handle_event(mut state, .Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert state.change_problem.is_empty()
+    }
+}
+
+test "items stay visible and can be toggled after the local date moves back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text(SCREEN_PATH, "{\"version\":1,\"next_id\":3,\"items\":[{\"id\":1,\"text\":\"Open\",\"created_on\":\"1970-01-02\",\"completed_on\":null},{\"id\":2,\"text\":\"Ticked\",\"created_on\":\"1970-01-01\",\"completed_on\":\"1970-01-02\"}]}")?
+        let state = screen_with([])?
+        let screen = rendered(mut state, 60, 10)
+        assert screen.contains("☐ Open") && !screen.contains("since") && screen.contains("☑ Ticked")
+        let _ = press(mut state, terminal.KEY_DOWN)
+        let _ = press(mut state, ' ')
+        assert rendered(mut state, 60, 10).contains("☐ Ticked")
+        let _ = press(mut state, ' ')
+        assert (load_list(SCREEN_PATH)?.items[1].completed_on ?? "") == "1970-01-01"
+    }
+}

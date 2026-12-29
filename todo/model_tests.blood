@@ -1,0 +1,351 @@
+namespace deskmate.todo
+
+priv const MONDAY: str = "2026-12-28"
+priv const TUESDAY: str = "2026-12-29"
+
+priv fn add_plain(mut list: TodoList, text: str, today: str) -> TodoItem fails { TodoError } {
+    provide { std.sys.Random.Fixed } { list.add(text, .Uncategorized, .Unspecified, today)? }
+}
+
+priv fn add_titled(mut list: TodoList, text: str, title: str) -> TodoItem needs { std.sys.Random } fails { TodoError } {
+    list.add(text, .Titled { title: title.clone() }, .Unspecified, MONDAY)?
+}
+
+test "adding assigns increasing ids and records the day" {
+    let list = TodoList.new()
+    let first = add_plain(mut list, "Write report", MONDAY)?
+    let second = add_plain(mut list, "Book travel", TUESDAY)?
+    assert first.id == 1 && second.id == 2
+    assert first.created_on == MONDAY
+    assert !first.is_done()
+}
+
+test "ids are never reused after removal" {
+    let list = TodoList.new()
+    let _ = add_plain(mut list, "First", MONDAY)?
+    let second = add_plain(mut list, "Second", MONDAY)?
+    let removed = list.remove(second.id)?
+    assert removed.text == "Second"
+    assert add_plain(mut list, "Third", MONDAY)?.id == 3
+    assert list.items.len() == 2
+}
+
+test "completing twice keeps the first completion day" {
+    let list = TodoList.new()
+    let item = add_plain(mut list, "Write report", MONDAY)?
+    let _ = list.set_done(item.id, true, MONDAY)?
+    let repeated = list.set_done(item.id, true, TUESDAY)?
+    assert (repeated.completed_on ?? "") == MONDAY
+}
+
+test "reopening clears the completion day" {
+    let list = TodoList.new()
+    let item = add_plain(mut list, "Write report", MONDAY)?
+    let _ = list.set_done(item.id, true, MONDAY)?
+    assert !list.set_done(item.id, false, TUESDAY)?.is_done()
+    assert !list.set_done(item.id, false, TUESDAY)?.is_done()
+}
+
+test "open items carry over and completed items drop off the next day" {
+    let list = TodoList.new()
+    let _ = add_plain(mut list, "Still open", MONDAY)?
+    let finished = add_plain(mut list, "Finished", MONDAY)?
+    let _ = list.set_done(finished.id, true, MONDAY)?
+    assert list.items_for(MONDAY, WEDNESDAY).len() == 2
+    let next_day = list.items_for(TUESDAY, WEDNESDAY)
+    assert next_day.len() == 1 && next_day[0].text == "Still open"
+    assert list.items.len() == 2
+}
+
+test "unknown ids are reported" {
+    let list = TodoList.new()
+    assert match (try list.remove(9)) { .Err(error) => error == TodoError.UnknownItem { id: 9 }, .Ok(_) => false }
+    assert match (try list.set_done(9, true, MONDAY)) { .Err(error) => error == TodoError.UnknownItem { id: 9 }, .Ok(_) => false }
+}
+
+test "item text is trimmed, flattened and stripped of escape codes" {
+    let list = TodoList.new()
+    assert add_plain(mut list, "  one\ntwo\x1b[31m red\x1b[0m  ", MONDAY)?.text == "one two red"
+}
+
+test "blank text is rejected" {
+    let list = TodoList.new()
+    assert match (try add_plain(mut list, " \n ", MONDAY)) { .Err(error) => error == TodoError.EmptyText, .Ok(_) => false }
+    assert list.items.len() == 0
+}
+
+test "a new category gets a uuid and items link to it" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = add_titled(mut list, "Write report", "  Work\x1b[31m ")?
+        assert list.categories.len() == 1 && list.categories[0].title == "Work"
+        assert std.Uuid.parse(list.categories[0].id)?.version() == 4
+        assert (item.category_id ?? "") == list.categories[0].id
+    }
+}
+
+test "category titles match without regard to case" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let first = add_titled(mut list, "One", "Büro")?
+        let second = add_titled(mut list, "Two", "BÜRO")?
+        assert list.categories.len() == 1 && list.categories[0].title == "Büro"
+        assert first.category_id == second.category_id
+    }
+}
+
+test "a blank category title means no category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        assert add_titled(mut list, "One", " \n ")?.category_id.is_none()
+        assert list.categories.is_empty()
+    }
+}
+
+test "rejected item text creates no category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        assert match (try add_titled(mut list, " ", "Work")) { .Err(error) => error == TodoError.EmptyText, .Ok(_) => false }
+        assert list.categories.is_empty()
+    }
+}
+
+test "an existing category is chosen by id and an unknown id is reported" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let first = add_titled(mut list, "One", "Work")?
+        let id = first.category_id ?? ""
+        assert list.add("Two", .Existing { id: id.clone() }, .Unspecified, MONDAY)?.category_id == first.category_id
+        assert match (try list.add("Three", .Existing { id: "missing" }, .Unspecified, MONDAY)) { .Err(error) => error == TodoError.UnknownCategory, .Ok(_) => false }
+        assert list.items.len() == 2
+    }
+}
+
+test "links survive a changed title" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = add_titled(mut list, "One", "Work")?
+        list.categories[0].title = "Office"
+        let groups = list.groups_for(MONDAY, WEDNESDAY)
+        assert groups.len() == 1 && (groups[0].title.clone() ?? "") == "Office"
+        assert groups[0].items[0].id == item.id
+    }
+}
+
+test "groups start with uncategorized items and follow category order" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let _ = add_titled(mut list, "Report", "Work")?
+        let _ = add_titled(mut list, "Plumber", "Home")?
+        let _ = add_plain(mut list, "Milk", MONDAY)?
+        let _ = add_titled(mut list, "Invoice", "Work")?
+        let groups = list.groups_for(MONDAY, WEDNESDAY)
+        assert groups.len() == 3
+        assert groups[0].title.is_none() && groups[0].items[0].text == "Milk"
+        assert (groups[1].title.clone() ?? "") == "Work" && groups[1].items.len() == 2
+        assert (groups[2].title.clone() ?? "") == "Home"
+    }
+}
+
+test "an item with a missing category record is shown without a category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let _ = add_titled(mut list, "One", "Work")?
+        list.categories = []
+        let groups = list.groups_for(MONDAY, WEDNESDAY)
+        assert groups.len() == 1 && groups[0].title.is_none() && groups[0].items.len() == 1
+    }
+}
+
+test "a category stays while any item uses it, including completed ones" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = add_titled(mut list, "One", "Work")?
+        let _ = list.set_done(item.id, true, MONDAY)?
+        list.prune_categories()
+        assert list.categories.len() == 1 && list.groups_for(TUESDAY, WEDNESDAY).is_empty()
+        let _ = list.remove(item.id)?
+        list.prune_categories()
+        assert list.categories.is_empty()
+    }
+}
+
+priv fn add_nested(mut list: TodoList, text: str, title: str, subtitle: str) -> TodoItem needs { std.sys.Random } fails { TodoError } {
+    list.add(text, .Titled { title: title.clone() }, .Titled { title: subtitle.clone() }, MONDAY)?
+}
+
+test "a new sub-category gets a uuid inside its category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = add_nested(mut list, "Footer", "Work", "  Website\x1b[31m ")?
+        let subcategory = list.categories[0].subcategories[0].clone()
+        assert subcategory.title == "Website"
+        assert std.Uuid.parse(subcategory.id)?.version() == 4
+        assert (item.category_id ?? "") == list.categories[0].id
+        assert (item.subcategory_id ?? "") == subcategory.id
+    }
+}
+
+test "sub-category titles match without regard to case within one category only" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let first = add_nested(mut list, "One", "Work", "Büro")?
+        let second = add_nested(mut list, "Two", "Work", "BÜRO")?
+        let elsewhere = add_nested(mut list, "Three", "Home", "Büro")?
+        assert first.subcategory_id == second.subcategory_id
+        assert first.subcategory_id != elsewhere.subcategory_id
+        assert list.categories[0].subcategories.len() == 1 && list.categories[1].subcategories.len() == 1
+    }
+}
+
+test "a blank sub-category title means none" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        assert add_nested(mut list, "One", "Work", " \n ")?.subcategory_id.is_none()
+        assert add_nested(mut list, "Two", " ", " ")?.category_id.is_none()
+        assert list.categories.len() == 1 && list.categories[0].subcategories.is_empty()
+    }
+}
+
+test "a sub-category needs a category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        assert match (try add_nested(mut list, "One", " ", "Website")) { .Err(error) => error == TodoError.SubcategoryWithoutCategory, .Ok(_) => false }
+        assert list.items.is_empty() && list.categories.is_empty()
+    }
+}
+
+test "an existing sub-category must belong to the chosen category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let work = add_nested(mut list, "One", "Work", "Website")?
+        let home = add_titled(mut list, "Two", "Home")?
+        let website = (work.subcategory_id ?? "").clone()
+        let reused = list.add("Three", .Existing { id: (work.category_id ?? "").clone() }, .Existing { id: website.clone() }, MONDAY)?
+        assert reused.subcategory_id == work.subcategory_id
+        assert match (try list.add("Four", .Existing { id: (home.category_id ?? "").clone() }, .Existing { id: website }, MONDAY)) { .Err(error) => error == TodoError.UnknownSubcategory, .Ok(_) => false }
+        assert list.items.len() == 3
+    }
+}
+
+test "a group lists its own items before its sub-categories" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let _ = add_nested(mut list, "Footer", "Work", "Website")?
+        let _ = add_nested(mut list, "Payroll", "Work", "Finance")?
+        let _ = add_titled(mut list, "Report", "Work")?
+        let groups = list.groups_for(MONDAY, WEDNESDAY)
+        assert groups.len() == 1 && groups[0].items.len() == 1 && groups[0].items[0].text == "Report"
+        assert groups[0].subgroups.len() == 2
+        assert groups[0].subgroups[0].title == "Website" && groups[0].subgroups[0].items[0].text == "Footer"
+        assert groups[0].subgroups[1].title == "Finance"
+    }
+}
+
+test "a group appears when all its items are in sub-categories" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let _ = add_nested(mut list, "Footer", "Work", "Website")?
+        let groups = list.groups_for(MONDAY, WEDNESDAY)
+        assert groups.len() == 1 && groups[0].items.is_empty() && groups[0].subgroups.len() == 1
+    }
+}
+
+test "an item with a missing sub-category record is shown under its category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let _ = add_nested(mut list, "Footer", "Work", "Website")?
+        list.categories[0].subcategories = []
+        let groups = list.groups_for(MONDAY, WEDNESDAY)
+        assert groups.len() == 1 && groups[0].items.len() == 1 && groups[0].subgroups.is_empty()
+    }
+}
+
+test "pruning removes only the unused sub-category" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let work = add_nested(mut list, "One", "Work", "Website")?
+        let _ = add_titled(mut list, "Two", "Work")?
+        let home = add_nested(mut list, "Three", "Home", "Website")?
+        let _ = list.set_done(home.id, true, MONDAY)?
+        let _ = list.remove(work.id)?
+        list.prune_categories()
+        assert list.categories.len() == 2
+        assert list.categories[0].subcategories.is_empty() && list.categories[1].subcategories.len() == 1
+    }
+}
+
+test "categories are found by cleaned title without regard to case" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = add_titled(mut list, "One", "Work")?
+        let found = find_titled(list.categories, " WORK ")
+        assert match found { .Some(category) => category.id == (item.category_id ?? ""), .None => false }
+        assert find_titled(list.categories, "Home").is_none()
+    }
+}
+
+priv const WEDNESDAY: str = "2026-12-30"
+
+test "a planned item stays hidden until its day and then carries over" {
+    let list = TodoList.new()
+    let item = add_plain(mut list, "Call bank", MONDAY)?
+    let planned = list.plan(item.id, TUESDAY)?
+    assert planned.created_on == MONDAY && planned.starts_on(MONDAY) == TUESDAY
+    assert list.items_for(MONDAY, WEDNESDAY).is_empty()
+    assert list.items_for(TUESDAY, WEDNESDAY).len() == 1 && list.items_for(WEDNESDAY, WEDNESDAY).len() == 1
+}
+
+test "a planned item ticked early shows on that day and returns to its planned day when unticked" {
+    let list = TodoList.new()
+    let item = add_plain(mut list, "Call bank", MONDAY)?
+    let _ = list.plan(item.id, WEDNESDAY)?
+    let _ = list.set_done(item.id, true, MONDAY)?
+    assert list.items_for(MONDAY, WEDNESDAY).len() == 1 && list.items_for(MONDAY, WEDNESDAY)[0].is_done()
+    assert list.items_for(WEDNESDAY, WEDNESDAY).is_empty()
+    let _ = list.set_done(item.id, false, MONDAY)?
+    assert list.items_for(MONDAY, WEDNESDAY).is_empty() && list.items_for(WEDNESDAY, WEDNESDAY).len() == 1
+}
+
+test "an item completed later appears unticked on earlier days" {
+    let list = TodoList.new()
+    let item = add_plain(mut list, "Write report", MONDAY)?
+    let _ = list.set_done(item.id, true, TUESDAY)?
+    assert !list.items_for(MONDAY, WEDNESDAY)[0].is_done()
+    assert list.items_for(TUESDAY, WEDNESDAY)[0].is_done()
+    assert list.items_for(WEDNESDAY, WEDNESDAY).is_empty()
+    assert list.items[0].is_done()
+}
+
+test "the first day is the earliest start and never after today" {
+    let list = TodoList.new()
+    assert list.first_day(TUESDAY) == TUESDAY
+    let item = add_plain(mut list, "Call bank", TUESDAY)?
+    let _ = list.plan(item.id, WEDNESDAY)?
+    assert list.first_day(TUESDAY) == TUESDAY
+    let _ = add_plain(mut list, "Older", MONDAY)?
+    assert list.first_day(TUESDAY) == MONDAY
+}
+
+test "an item added on a later local date counts as started today" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = list.add("Travel", .Uncategorized, .Unspecified, TUESDAY)?
+        assert list.items_for(MONDAY, MONDAY).len() == 1
+        assert item_text(item, MONDAY) == "1 [ ] Travel"
+        assert list.items_for(MONDAY, TUESDAY).is_empty()
+        let _ = list.plan(item.id, WEDNESDAY)?
+        assert list.items_for(MONDAY, MONDAY).is_empty()
+    }
+}
+
+test "an item completed on a later local date counts as completed today" {
+    provide { std.sys.Random.Live } {
+        let list = TodoList.new()
+        let item = list.add("Travel", .Uncategorized, .Unspecified, MONDAY)?
+        let _ = list.set_done(item.id, true, WEDNESDAY)?
+        assert list.items_for(TUESDAY, TUESDAY)[0].is_done()
+        assert !list.items_for(MONDAY, TUESDAY)[0].is_done()
+        assert list.items_for(WEDNESDAY, TUESDAY).is_empty()
+    }
+}

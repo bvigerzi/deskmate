@@ -1,0 +1,72 @@
+namespace deskmate.timezone
+
+@derive(Eq, Show, cli.Command)
+pub enum TimezoneAction {
+    @cli.Command(root: true)
+    Open,
+    @cli.Command(help: "Print the configured time zones and their current times")
+    List {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Show a clock for a country, city or time zone")
+    Add {
+        @cli.Command(positional: true, help: "Country, city or zone, such as Japan, New York or Asia/Tokyo")
+        place: Vec<str>,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Stop showing a clock")
+    Delete {
+        @cli.Command(positional: true, help: "Name, city or zone of a configured clock")
+        place: Vec<str>,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+}
+
+priv fn home_date(now: std.time.Timestamp) -> str needs { std.sys.Clock } fails { TimezoneError } {
+    let local = std.time.local(now) catch { std.sys.IoError { .. } => fail TimezoneError.ClockFailed }
+    std.time.format_date(local.date)
+}
+
+priv fn print_clocks(path: str, as_json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TimezoneError, std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let clocks = read_clocks(path, now)?
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(clocks)}\n")?
+        return
+    }
+    let today = home_date(now)?
+    let lines: Vec<str> = []
+    for clock in clocks { lines.push("${clock.label()} ${clock.reading(today)}") }
+    if clocks.is_empty() { lines.push("No time zones added.") }
+    std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
+}
+
+priv fn print_change(path: str, change: PlaceChange, as_json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TimezoneError, std.sys.IoError } {
+    let place = change_places(path, change)?
+    let now = std.sys.Clock.wall()
+    let clock = read_clock(place, now)
+    let prefix = if change is .Delete { .. } { "deleted " } else { "" }
+    let output = if as_json { std.json.encode(clock) } else { "$prefix${clock.label()} ${clock.reading(home_date(now)?)}" }
+    std.sys.Stdio.write_out("$output\n")?
+}
+
+pub fn run_command(path: str, action: TimezoneAction) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        match action {
+            .Open => print_clocks(path, false)?,
+            .List { json } => print_clocks(path, json)?,
+            .Add { place, json } => print_change(path, .Add { query: std.text.join(place, " ") }, json)?,
+            .Delete { place, json } => print_change(path, .Delete { query: std.text.join(place, " ") }, json)?,
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        error => {
+            std.sys.Stdio.eprintln("error: ${error.message()}")
+            1
+        }
+    }
+}

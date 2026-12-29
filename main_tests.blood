@@ -1,0 +1,8 @@
+namespace deskmate
+
+test "no subcommand opens the default view" {
+    assert cli.parse<Application>([])? is .Open
+    assert cli.parse<Application>(["todo"])? is .Todo(.Open)
+    assert cli.parse<Application>(["timezone"])? is .Timezone(.Open)
+    assert (try cli.parse<Application>(["unknown"])).is_err()
+}

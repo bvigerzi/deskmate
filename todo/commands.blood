@@ -1,0 +1,79 @@
+namespace deskmate.todo
+
+@derive(Eq, Show, cli.Command)
+pub enum TodoAction {
+    @cli.Command(root: true)
+    Open,
+    @cli.Command(help: "Print today's list")
+    View {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Add an item")
+    Add {
+        @cli.Command(positional: true, help: "Item text")
+        text: Vec<str>,
+        @cli.Command(help: "Category title, created if it is new", value_name: "TITLE")
+        category: Option<str>,
+        @cli.Command(help: "Sub-category title within the category, created if it is new", value_name: "TITLE")
+        subcategory: Option<str>,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Mark an item as completed")
+    Done {
+        @cli.Command(positional: true, help: "Item ID")
+        id: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Mark an item as not completed")
+    Undone {
+        @cli.Command(positional: true, help: "Item ID")
+        id: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Delete an item")
+    Remove {
+        @cli.Command(positional: true, help: "Item ID")
+        id: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+}
+
+priv fn print_day(as_json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { TodoError, std.sys.IoError } {
+    let list = load_list(data_path()?)?
+    let date = local_now()?.date
+    let output = if as_json { day_json(list, date) } else { day_text(list, date) }
+    std.sys.Stdio.write_out("$output\n")?
+}
+
+priv fn print_change(change: TodoChange, as_json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { TodoError, std.sys.IoError } {
+    let changed = change_list(data_path()?, change)?
+    let today = std.time.format_date(local_now()?.date)
+    let prefix = if change is .Remove { .. } { "removed " } else { "" }
+    let output = if as_json { item_json(changed) } else { "$prefix${changed_text(changed, today)}" }
+    std.sys.Stdio.write_out("$output\n")?
+}
+
+pub fn run_text_action(action: TodoAction) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        match action {
+            .Open => print_day(false)?,
+            .View { json } => print_day(json)?,
+            .Add { text, category, subcategory, json } => print_change(.Add { text: std.text.join(text, " "), category: .Titled { title: category.clone() ?? "" }, subcategory: .Titled { title: subcategory.clone() ?? "" }, day: .None }, json)?,
+            .Done { id, json } => print_change(.SetDone { id, is_done: true }, json)?,
+            .Undone { id, json } => print_change(.SetDone { id, is_done: false }, json)?,
+            .Remove { id, json } => print_change(.Remove { id }, json)?,
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        error => {
+            std.sys.Stdio.eprintln("error: ${error.message()}")
+            1
+        }
+    }
+}

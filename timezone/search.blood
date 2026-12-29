@@ -1,0 +1,110 @@
+namespace deskmate.timezone
+
+priv const NO_MATCH_RANK: u64 = 5
+priv const FIRST_COMBINING_MARK: u32 = 768
+priv const LAST_COMBINING_MARK: u32 = 879
+priv const WORD_BREAKS: str = " ("
+
+pub struct PlaceOption {
+    pub zone: str
+    pub name: str
+    pub city: str
+    pub country: str
+    pub country_code: str
+    pub offset: str
+}
+
+priv fn push_option(mut options: Vec<PlaceOption>, place: Place, country: Country, country_code: str, now: std.time.Timestamp) needs { std.sys.Fs } {
+    let .Ok(rules) = (try load_zone(place.zone)) else { return }
+    options.push(PlaceOption {
+        zone: place.zone.clone(),
+        name: place.name.clone(),
+        city: city_name(place.zone),
+        country: country.name.clone(),
+        country_code: country_code.clone(),
+        offset: offset_label(rules.offset_at(unix_seconds(now)).offset_secs.to_i64()),
+    })
+}
+
+pub fn load_options(now: std.time.Timestamp) -> Vec<PlaceOption> needs { std.sys.Fs } fails { TimezoneError } {
+    let options: Vec<PlaceOption> = []
+    push_option(mut options, Place { zone: "UTC", name: "UTC" }, Country { name: "", zones: [] }, "", now)
+    for (code, country) in load_countries()? {
+        let is_single = has_one_time(country, now)
+        for zone in country.zones {
+            push_option(mut options, Place { zone: zone.clone(), name: place_name(country, zone, is_single) }, country, code, now)
+        }
+    }
+    options.sort_by() { left, right => left.city.cmp(right.city) }
+    options
+}
+
+priv fn plain_letter(letter: u32) -> str {
+    match letter {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => "a",
+        'ç' => "c",
+        'è' | 'é' | 'ê' | 'ë' => "e",
+        'ì' | 'í' | 'î' | 'ï' => "i",
+        'ñ' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => "o",
+        'ù' | 'ú' | 'û' | 'ü' => "u",
+        'ý' | 'ÿ' => "y",
+        '-' | '_' => " ",
+        '&' => "and",
+        '\'' | '‘' | '’' => "",
+        _ => {
+            let kept = ""
+            if letter < FIRST_COMBINING_MARK || letter > LAST_COMBINING_MARK { kept.push_char(std.text.Char(letter)) }
+            kept
+        }
+    }
+}
+
+priv fn searchable(text: str) -> str {
+    let plain = ""
+    for letter in std.text.lower(text).chars() { plain.push(plain_letter(letter)) }
+    plain
+}
+
+priv fn everyday_names(country: str) -> Vec<str> {
+    let parts = country.split(" (")
+    if parts.len() != 2 { return [country.clone()] }
+    let qualifier = parts[1].replace(")", "")
+    [country.clone(), "${parts[0]} $qualifier", "$qualifier ${parts[0]}", qualifier]
+}
+
+priv fn starts_later_word(name: str, wanted: str) -> bool {
+    for index in 0..WORD_BREAKS.len() {
+        if name.contains("${WORD_BREAKS[index..index + 1]}$wanted") { return true }
+    }
+    false
+}
+
+priv fn name_rank(name: str, wanted: str) -> u64 {
+    if name == wanted { return 0 }
+    if name.starts_with(wanted) { return 1 }
+    if starts_later_word(name, wanted) { return 2 }
+    if name.contains(wanted) { 3 } else { NO_MATCH_RANK }
+}
+
+priv fn option_rank(option: PlaceOption, wanted: str) -> u64 {
+    if std.text.lower(option.country_code) == wanted { return 0 }
+    let best = name_rank(searchable(option.city), wanted)
+    for name in everyday_names(option.country) { best = std.num.min(best, name_rank(searchable(name), wanted)) }
+    if best == NO_MATCH_RANK && searchable(option.zone).contains(wanted) { return 4 }
+    best
+}
+
+pub fn search_options(options: Vec<PlaceOption>, query: str) -> Vec<PlaceOption> {
+    let wanted = searchable(query.trim())
+    if wanted.is_empty() { return options.clone() }
+    let ranks: Vec<u64> = []
+    for option in options { ranks.push(option_rank(option, wanted)) }
+    let found: Vec<PlaceOption> = []
+    for rank in 0..NO_MATCH_RANK {
+        for index in 0..options.len() {
+            if ranks[index] == rank { found.push(options[index].clone()) }
+        }
+    }
+    found
+}

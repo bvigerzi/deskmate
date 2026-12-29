@@ -1,0 +1,138 @@
+namespace deskmate.timezone
+
+priv const SAMPLE_DAYS: i64 = 91
+priv const SAMPLE_COUNT: i64 = 4
+priv const LONGEST_FULL_CHOICE_LIST: u64 = 12
+priv const SECONDS_PER_DAY: i64 = 86400
+
+pub struct Country {
+    pub name: str
+    pub zones: Vec<str>
+}
+
+priv fn table_rows(file_name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { TimezoneError } {
+    let path = std.path.join(time.DEFAULT_ZONEINFO_DIR, file_name)
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => fail TimezoneError.MissingZoneData { zone: path } }
+    let rows: Vec<Vec<str>> = []
+    for line in content.lines() {
+        if !line.is_empty() && !line.starts_with("#") { rows.push(line.split("\t")) }
+    }
+    rows
+}
+
+pub fn load_countries() -> Vec<(str, Country)> needs { std.sys.Fs } fails { TimezoneError } {
+    let zone_rows = table_rows("zone.tab")?
+    let countries: Vec<(str, Country)> = []
+    for row in table_rows("iso3166.tab")? {
+        if row.len() < 2 { continue }
+        let zones: Vec<str> = []
+        for zone_row in zone_rows {
+            if zone_row.len() > 2 && zone_row[0] == row[0] { zones.push(zone_row[2].clone()) }
+        }
+        if !zones.is_empty() { countries.push((row[0].clone(), Country { name: row[1].clone(), zones })) }
+    }
+    countries
+}
+
+pub fn load_zone(zone: str) -> time.TimeZone needs { std.sys.Fs } fails { TimezoneError } {
+    time.load_system(zone) catch { _ => fail TimezoneError.MissingZoneData { zone: zone.clone() } }
+}
+
+priv fn yearly_offsets(zone: str, now: std.time.Timestamp) -> Vec<i64> needs { std.sys.Fs } fails { TimezoneError } {
+    let rules = load_zone(zone)?
+    let offsets: Vec<i64> = []
+    for sample in 0..SAMPLE_COUNT {
+        offsets.push(rules.offset_at(unix_seconds(now) + sample * SAMPLE_DAYS * SECONDS_PER_DAY).offset_secs.to_i64())
+    }
+    offsets
+}
+
+priv struct DistinctZones {
+    zones: Vec<str>
+    has_unreadable: bool
+}
+
+priv fn distinct_zones(country: Country, now: std.time.Timestamp) -> DistinctZones needs { std.sys.Fs } {
+    let seen: Vec<Vec<i64>> = []
+    let zones: Vec<str> = []
+    let has_unreadable = false
+    for zone in country.zones {
+        let .Ok(offsets) = (try yearly_offsets(zone, now)) else {
+            has_unreadable = true
+            continue
+        }
+        if !seen.contains(offsets) {
+            seen.push(offsets)
+            zones.push(zone.clone())
+        }
+    }
+    DistinctZones { zones, has_unreadable }
+}
+
+pub fn has_one_time(country: Country, now: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+    let distinct = distinct_zones(country, now)
+    distinct.zones.len() == 1 && !distinct.has_unreadable
+}
+
+pub fn place_name(country: Country, zone: str, is_single: bool) -> str {
+    if is_single { country.name.clone() } else { city_name(zone) }
+}
+
+priv fn matches_country(code: str, name: str, query: str) -> bool {
+    if matches_name(code, query) || matches_name(name, query) { return true }
+    if code == "GB" && matches_name("UK", query) { return true }
+    let parts = name.split(" (")
+    if parts.len() != 2 || !parts[1].ends_with(")") { return false }
+    let qualifier = parts[1].replace(")", "")
+    matches_name(parts[0], query) || matches_name("$qualifier ${parts[0]}", query)
+}
+
+priv fn place_in(country: Country, zone: str, now: std.time.Timestamp) -> Place needs { std.sys.Fs } fails { TimezoneError } {
+    let _ = load_zone(zone)?
+    Place { zone: zone.clone(), name: place_name(country, zone, has_one_time(country, now)) }
+}
+
+pub fn find_place(query: str, now: std.time.Timestamp) -> Place needs { std.sys.Fs } fails { TimezoneError } {
+    let wanted = query.trim()
+    if wanted.is_empty() { fail .EmptyPlace }
+    if matches_name("UTC", wanted) {
+        let _ = load_zone("UTC")?
+        return Place { zone: "UTC", name: "UTC" }
+    }
+    let countries = load_countries()?
+    for (_, country) in countries {
+        for zone in country.zones {
+            if matches_name(zone, wanted) { return place_in(country, zone, now)? }
+        }
+    }
+    let matched: Vec<u64> = []
+    for index in 0..countries.len() {
+        if matches_country(countries[index].0, countries[index].1.name, wanted) { matched.push(index) }
+    }
+    if matched.len() > 1 {
+        let names: Vec<str> = []
+        for index in matched { names.push(countries[index].1.name.clone()) }
+        fail .SeveralMatches { place: wanted, choices: std.text.join(names, ", ") }
+    }
+    if matched.len() == 1 {
+        let distinct = distinct_zones(countries[matched[0]].1, now)
+        let zones = distinct.zones.clone()
+        if zones.is_empty() { fail .MissingZoneData { zone: countries[matched[0]].1.zones[0].clone() } }
+        let name = countries[matched[0]].1.name.clone()
+        if zones.len() == 1 && !distinct.has_unreadable { return Place { zone: zones[0].clone(), name } }
+        let cities: Vec<str> = []
+        if countries[matched[0]].1.zones.len() <= LONGEST_FULL_CHOICE_LIST {
+            for zone in countries[matched[0]].1.zones { cities.push(city_name(zone)) }
+        } else {
+            for zone in zones { cities.push(city_name(zone)) }
+        }
+        fail .AmbiguousPlace { country: name, choices: std.text.join(cities, ", ") }
+    }
+    for (_, country) in countries {
+        for zone in country.zones {
+            if matches_name(city_name(zone), wanted) { return place_in(country, zone, now)? }
+        }
+    }
+    let _ = time.load_system(wanted) catch { _ => fail TimezoneError.UnknownPlace { place: wanted } }
+    Place { zone: wanted.clone(), name: city_name(wanted) }
+}
